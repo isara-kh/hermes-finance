@@ -24,6 +24,10 @@ below; never from memory, never estimated.
   if it isn't production), or in the Hermes Desktop's plugin settings. Never ask them to paste a key into the chat.
 - Net worth may carry a "Payment in transit" line: a card payment that left the bank but the card hasn't posted yet,
   counted as already paid. Mention it when it explains a change.
+- A loan may be held on a credit card (`on_card` on the loan, `instalments` on the card): an instalment plan whose
+  unbilled rest the card's balance already includes. It's counted once, in the card: the loan keeps its own
+  `remaining`, but `finance_loans` `total` leaves it out (`inside_cards` is how much is held on cards) and so do net
+  worth and its debts. Never count it again on top of the card.
 - Dates are the local dates the banks report; "today" is the machine's local date.
 
 ## Read tools (read-only, safe, no approval needed)
