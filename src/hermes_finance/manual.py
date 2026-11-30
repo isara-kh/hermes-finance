@@ -35,7 +35,7 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import insights
+from . import insights, oncard
 from .db import account_policy_sql, display_currency, now
 
 KINDS = ("bank", "credit_card", "investment", "loan", "vehicle", "property", "other_asset", "other_liability")
@@ -548,8 +548,11 @@ def _check_loan_link(conn: sqlite3.Connection, loan_id: int | None) -> None:
 def create(conn: sqlite3.Connection, data: dict[str, Any], today: date, estimate: bool = False) -> dict[str, Any]:
     """Add a manual account. `estimate` (valuation.create, when the source is on and the lookup inputs are there): a vehicle /
     property without a value follows its estimate (value_source 'estimate', $0 until the first one arrives)."""
+    on_card, data = oncard.take(data)   # a loan held on a credit card (oncard.py): saved with the account
     with conn:
         account_id = insert(conn, data, today, estimate)
+        if on_card is not oncard.UNSET:
+            oncard.write(conn, get(conn, account_id), on_card)
     return describe(conn, get(conn, account_id), today)
 
 
@@ -591,8 +594,11 @@ def edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today:
         raise ManualError("expected an object of fields")
     if "kind" in data and data["kind"] != kind:
         raise ManualError("kind can't be changed; archive this one and add a new one", "kind")
+    on_card, data = oncard.take(data)   # a loan held on a credit card (oncard.py)
     clean = validate(kind, {k: v for k, v in data.items() if k != "kind"}, today, partial=True)
     merged = {c: row[c] for c in COLUMNS} | clean
+    if on_card is not oncard.UNSET:   # checked before anything is written, against the loan as it will be
+        oncard.check(conn, {"id": row["id"], "kind": kind, "currency": merged["currency"]}, on_card)
     if "linked_loan_id" in clean:
         _check_loan_link(conn, clean["linked_loan_id"])
     for field in REQUIRED[kind]:
@@ -628,6 +634,8 @@ def edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today:
             _history_row(conn, row["id"], merged["balance_as_of"], merged["balance"])
         if kind in MATCH_KINDS:
             rebuild_loan(conn, row["id"])
+        if on_card is not oncard.UNSET:
+            oncard.write(conn, {"id": row["id"], "kind": kind, "currency": merged["currency"]}, on_card)
     return describe(conn, get(conn, row["id"]), today)
 
 
@@ -635,6 +643,7 @@ def archive(conn: sqlite3.Connection, account_id: Any, today: date) -> dict[str,
     row = get(conn, account_id)
     with conn:
         conn.execute("UPDATE manual_accounts SET archived_at = ?, updated_at = ? WHERE id = ?", (now(), now(), row["id"]))
+        oncard.drop(conn, row["id"])   # a loan held on this card, or this loan's card: the link goes with it
     return describe(conn, get(conn, row["id"], include_archived=True), today)
 
 
@@ -882,9 +891,11 @@ GROUPS = {"bank": "cash", "credit_card": "cards", "loan": "loans", "investment":
 
 
 def describe(conn: sqlite3.Connection, row: sqlite3.Row, today: date, spark_days: int = 60,
-             free: dict[str, bool] | None = None) -> dict[str, Any]:
+             free: dict[str, bool] | None = None, links: dict[int, dict[str, Any]] | None = None) -> dict[str, Any]:
     """A manual account as the dashboard shows it: signed value, freshness, loan progress, and (vehicle / property)
-    its estimate. `free`: which keyless sources are on (read from the config when None)."""
+    its estimate. `free`: which keyless sources are on (read from the config when None). A loan's `on_card` and a
+    card's `instalments` / `instalment_loans`: a loan held on a credit card (oncard.py; `links`: oncard.status(),
+    read when None)."""
     d = {k: row[k] for k in row.keys() if k != "vin_decoded"}
     kind = row["kind"]
     d["manual"] = True
@@ -917,6 +928,7 @@ def describe(conn: sqlite3.Connection, row: sqlite3.Row, today: date, spark_days
         d["next_payment"] = nxt.isoformat() if nxt else None
         first = nxt or add_one_month(today)
         d["payoff"] = payoff(row["balance"], row["interest_rate"], row["monthly_payment"], first)
+        d["on_card"] = oncard.loan_view((oncard.status(conn) if links is None else links).get(row["id"]))
     if kind == "credit_card":
         # Payments lower it, purchases aren't seen: "≈ $X (last set $Y on DATE, minus $Z matched payments)".
         effective = [p for p in payments(conn, row["id"]) if p["date"] > row["balance_as_of"]]
@@ -926,6 +938,7 @@ def describe(conn: sqlite3.Connection, row: sqlite3.Row, today: date, spark_days
         d["approx"] = auto or bool(effective)
         d["last_payment"] = ({"date": effective[0]["date"], "amount": effective[0]["amount"],
                               "name": effective[0]["merchant_name"] or effective[0]["name"]} if effective else None)
+        d.update(oncard.card_view(conn, row["id"], oncard.status(conn) if links is None else links))
     if kind in VALUE_KINDS:
         from . import valuation  # it imports this module
         d["valuation"] = valuation.state(conn, row, today, free)
@@ -943,8 +956,9 @@ def summary(conn: sqlite3.Connection, today: date, include_archived: bool = Fals
     if any(r["kind"] in VALUE_KINDS for r in all_rows):
         from . import config
         free = config.free_sources(conn=conn)  # read once for the whole list (TASK-18: with the Settings switches)
-    items = [describe(conn, r, today, free=free) for r in all_rows]
     policy = set(insights.excluded_accounts(conn))   # the account policy: kept, and left out of every total
+    links = oncard.status(conn, policy)               # loans held on a credit card: counted in the card
+    items = [describe(conn, r, today, free=free, links=links) for r in all_rows]
     for x in items:
         x["excluded"] = insights.manual_nw_id(x["id"]) in policy
     live = [x for x in items if not x["archived_at"]]
@@ -953,8 +967,11 @@ def summary(conn: sqlite3.Connection, today: date, include_archived: bool = Fals
     # Totals are one currency: the display currency. A foreign account is listed with its own code and amount but is
     # never added in (there is no conversion here).
     shown = [x for x in counted if (x.get("currency") or display).strip().upper() == display]
+    held = [x for x in shown if (x.get("on_card") or {}).get("counted")]   # in their card's balance: counted there
+    held_ids = {x["id"] for x in held}
     assets = _r(sum(x["balance"] for x in shown if not x["liability"]))
-    debts = _r(sum(x["balance"] for x in shown if x["liability"]))
+    debts = _r(sum(x["balance"] for x in shown if x["liability"] and x["id"] not in held_ids))
     return {"accounts": items, "assets": assets, "debts": debts, "net": _r(assets - debts), "count": len(live),
             "excluded_count": sum(1 for x in live if x["excluded"]),
-            "foreign_count": sum(1 for x in counted if (x.get("currency") or display).strip().upper() != display)}
+            "foreign_count": sum(1 for x in counted if (x.get("currency") or display).strip().upper() != display),
+            "on_cards": {"count": len(held), "total": _r(sum(x["balance"] for x in held))}}

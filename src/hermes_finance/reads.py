@@ -496,7 +496,10 @@ def networth(conn: sqlite3.Connection, today: date, history: bool = False, custo
              "mask": None, "institution": m["institution"], "type": m["kind"], "subtype": m["subtype_label"],
              "balance": m["balance"], "signed": m["signed"], "limit": m["credit_limit"], "as_of": m["as_of"],
              "stale": m["stale"], "approx": m.get("approx", False),
-             **({"valuation": valuation_json(m)} if m.get("valuation") else {})})
+             **({"valuation": valuation_json(m)} if m.get("valuation") else {}),
+             # a loan held on a credit card (oncard.py): the card it's in, and the card's instalments
+             **({"on_card": m["on_card"]} if m.get("on_card") else {}),
+             **({"instalments": m["instalments"]} if m.get("instalments") else {})})
     narrowed = custom or cash_only
     groups = []
     for g in nw["breakdown"]:
@@ -512,6 +515,7 @@ def networth(conn: sqlite3.Connection, today: date, history: bool = False, custo
         else:
             groups.append({**{k: g[k] for k in ("key", "label", "asset", "count", "total", "signed", "custom",
                                                 "month_start", "month_change")},
+                           **{k: g[k] for k in ("on_cards", "instalments") if k in g},
                            "accounts": by_group[g["key"]]})
     top = nw["custom"] if narrowed else nw
     points = nw["history"]
@@ -597,9 +601,12 @@ def loans(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
             "apr": l["apr"], "monthly_payment": l["monthly_payment"], "payoff": l["payoff"],
             "next_payment": l["next_payment"], "last_payment": l["last_payment"], "match_pattern": l["match_pattern"],
             "auto_updates": l.get("auto_updates", False), "applied_count": l.get("applied_count"),
-            "balance_as_of": l["balance_as_of"], "stale": l["stale"]} for l in d["loans"]]
+            "balance_as_of": l["balance_as_of"], "stale": l["stale"], "on_card": l.get("on_card")} for l in d["loans"]]
+    # total: what the loans add to what is owed. A loan held on a credit card (oncard.py) is in its card's balance, so
+    # it's in inside_cards instead (its `remaining` is still its own balance).
     return {"today": today.isoformat(), "currency": display_currency(conn), "count": len(out), "loans": out,
             "total": _r(sum(g["total"] for g in d["groups"] if g["key"].startswith("loan:"))),
+            "inside_cards": d["on_cards"]["total"],
             "monthly": d["monthly"]["loans"]}
 
 
@@ -878,6 +885,12 @@ def networth_text(p: dict[str, Any]) -> str:
             if mode == "all" and not a["counted"]:
                 tag += " [not counted in Custom]"
             stale = f" (stale, as of {a['as_of']})" if a["stale"] else ""
+            oc = a.get("on_card")
+            if oc:   # a loan held on a credit card: its balance is in the card's
+                tag += (f" [inside {oc['name']}, counted in the card]" if oc["counted"]
+                        else f" [paid through {oc['name']}, counted on its own: {oc['reason']}]")
+            if a.get("instalments"):
+                stale += f" (includes {money(a['instalments'], cents=True, currency=p.get('currency'))} in instalments)"
             val = ""
             if a.get("valuation"):
                 v = a["valuation"]
@@ -965,13 +978,17 @@ def loans_text(p: dict[str, Any]) -> str:
 
     def row(l: dict[str, Any]) -> list[Any]:
         cur = l.get("currency") or p.get("currency")
-        return [l["name"] + ("" if l["manual"] else " [plaid]") + ("" if cur == p.get("currency") else f" ({cur})"),
+        oc = l.get("on_card")
+        inside = f" [inside {oc['name']}]" if oc and oc["counted"] else ""
+        return [l["name"] + ("" if l["manual"] else " [plaid]") + ("" if cur == p.get("currency") else f" ({cur})") + inside,
                 _m(l["remaining"], cur), "-" if l["apr"] is None else f"{l['apr']}%", _m(l["monthly_payment"], cur),
                 "paid off" if l["paid_off"] else payoff(l["payoff"]), last(l["last_payment"], cur)]
 
     rows = [row(l) for l in p["loans"]]
+    inside = (f" (plus {q(p['inside_cards'])} inside credit cards, counted in the cards)"
+              if p.get("inside_cards") else "")
     return "\n".join([_table(["loan", "remaining", "apr", "payment", "payoff", "last payment"], rows),
-                      f"Total remaining {q(p['total'])}, {q(p['monthly'])} a month"])
+                      f"Total remaining {q(p['total'])}{inside}, {q(p['monthly'])} a month"])
 
 
 def holdings_text(p: dict[str, Any]) -> str:

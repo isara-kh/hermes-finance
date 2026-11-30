@@ -25,7 +25,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Iterator, Sequence
 
-from . import alpaca, groupbudget, rollover
+from . import alpaca, groupbudget, oncard, rollover
 from .money import SYMBOLS, code as currency_code, money
 from .db import ACCOUNT_POLICY_KEY, account_policy_sql, account_policy_value, display_currency, now
 
@@ -1395,9 +1395,14 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
     `excluded` (default: the saved selection, networth_excluded()), with the accounts it leaves out.
     TASK-22: with `today`, `in_transit` lists the card payments in transit (transit.py), each counted as reducing its
     card's balance: debts (and Custom's, while the card counts there) are that much lower, and so is today's history
-    point's. The groups and the accounts keep the balances the banks report."""
+    point's. The groups and the accounts keep the balances the banks report.
+    A loan held on a credit card (oncard.py) is part of its card's balance: listed and counted in its group's `count`,
+    its balance in no total (All, Custom, the month start, every history point); the Loans group's `on_cards` and the
+    Credit cards group's `instalments` say how much of the card total that is."""
     skip = set(networth_excluded(conn) if excluded is None else excluded)
     policy = set(excluded_accounts(conn))
+    held = oncard.counted_nw_ids(conn, policy)   # loans held on a card: counted in the card's balance, never twice
+    held_total, held_count = 0.0, 0
     display = _display(conn)
     groups = {t: 0.0 for t in ASSET_TYPES + DEBT_TYPES}
     counts: dict[str, int] = defaultdict(int)
@@ -1447,8 +1452,12 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
                             "signed": _r(m["balance"] if m["kind"] in MANUAL_ASSET_KINDS else -m["balance"]),
                             "currency": code, "as_of": m["balance_as_of"], "stale": False})
             continue
-        manual_by_kind[m["kind"]] += m["balance"]
         manual_counts[m["kind"]] += 1
+        if manual_nw_id(m["id"]) in held:
+            held_total += m["balance"]
+            held_count += 1
+            continue
+        manual_by_kind[m["kind"]] += m["balance"]
     m_assets = _r(sum(manual_by_kind[k] for k in MANUAL_ASSET_KINDS))
     m_debts = _r(sum(manual_by_kind[k] for k in MANUAL_DEBT_KINDS))
     assets = _r(sum(groups[t] for t in ASSET_TYPES) + m_assets)
@@ -1470,11 +1479,11 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
             left_out.append({k: a[k] for k in ("id", "source", "name", "mask", "institution", "kind", "group", "signed")}
                             | {"balance": _r(a["balance"])})
         else:
-            c_total[a["group"]] += a["balance"]
+            c_total[a["group"]] += 0.0 if a["id"] in held else a["balance"]   # a loan held on a card: in the card
             c_count[a["group"]] += 1
     c_assets = _r(sum(v for g, v in c_total.items() if g in ASSET_GROUPS))
     c_debts = _r(sum(v for g, v in c_total.items() if g not in ASSET_GROUPS))
-    ms = _month_start(conn, _today(today), policy)  # each group's total at the start of the current month
+    ms = _month_start(conn, _today(today), policy | held)  # each group's total at the start of the current month
     breakdown = []
     for key, label, is_asset, types, kinds in BREAKDOWN:
         total = _r(sum(groups[t] for t in types) + sum(manual_by_kind[k] for k in kinds))
@@ -1496,6 +1505,10 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
                           "month_start": month_start, "month_change": month_change,
                           "manual_count": sum(manual_counts[k] for k in kinds),
                           "custom": {"count": c_count[key], "total": ctot, "signed": ctot if is_asset else _r(-ctot)}})
+        if key == "loans":   # the loans held on a card: listed here, counted in Credit cards
+            breakdown[-1]["on_cards"] = {"count": held_count, "total": _r(held_total)}
+        elif key == "cards":
+            breakdown[-1]["instalments"] = _r(held_total)
     in_transit = transit_entries(conn, today, policy | foreign_ids, skip) if today else []
     debts = _r(debts - sum(e["amount"] for e in in_transit))
     c_debts = _r(c_debts - sum(e["amount"] for e in in_transit if e["counted_custom"]))
@@ -1510,7 +1523,7 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
            "manual": {"assets": m_assets, "debts": m_debts, "count": sum(manual_counts.values())},
            "breakdown": breakdown, "institutions": list(banks.values()), "foreign": foreign}
     if history:
-        out.update(net_worth_history(conn, skip, policy | foreign_ids))
+        out.update(net_worth_history(conn, skip, policy | foreign_ids | held))
         point = next((p for p in out["history"] if p["date"] == today.isoformat()), None) if in_transit else None
         if point:   # today's point, as the figure above
             moved = sum(e["amount"] for e in in_transit)
@@ -1541,9 +1554,15 @@ def net_worth_history(conn: sqlite3.Connection, excluded: Iterable[str] = (),
     same point counting only the accounts Custom counts today (the Custom line: today's selection applied to every
     day, so changing it never makes the line jump). An archived manual account never counts in Custom (it isn't in
     the selection at all), so it's in no point of that line. A direct call with policy_excluded=None reads the saved
-    policy, so no caller can bypass it by accident; passing a set explicitly still wins."""
+    policy, so no caller can bypass it by accident; passing a set explicitly still wins. A loan held on a credit card
+    (oncard.py) is in its card's balance: with policy_excluded=None it adds nothing to any point (the links as they are
+    today, on every day); a caller passing a set includes those loans itself (net_worth() does)."""
     skip = set(excluded)
-    policy = set(excluded_accounts(conn) if policy_excluded is None else policy_excluded)
+    if policy_excluded is None:
+        saved_policy = set(excluded_accounts(conn))
+        policy = saved_policy | oncard.counted_nw_ids(conn, saved_policy)
+    else:
+        policy = set(policy_excluded)
     display = _display(conn)
     rows = conn.execute(
         f"""SELECT s.date, s.account_id, s.current, a.type FROM balance_snapshots s

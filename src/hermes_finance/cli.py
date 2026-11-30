@@ -450,8 +450,24 @@ CLEARABLE = ("institution", "subtype", "credit_limit", "interest_rate", "origina
              "zip_code", "address", "vehicle_condition", "linked_loan_id")
 
 
+def _on_card_arg(text: str) -> int | str:
+    """--on-card: a manual credit card's id, or none (unlink)."""
+    if text.strip().lower() == "none":
+        return "none"
+    if text.strip().isdigit() and int(text) > 0:
+        return int(text)
+    raise argparse.ArgumentTypeError(f"expected a credit card's id or none, not {text!r}")
+
+
+ON_CARD_HELP = ("loans: the id of the manual credit card it's billed through, whose balance already includes what's "
+                "left on it (an instalment plan): counted once, in the card; none to unlink")
+
+
 def _manual_fields(args) -> dict:
     fields = {field: getattr(args, field) for _, field, _, _ in MANUAL_FLAGS if getattr(args, field) is not None}
+    on_card = getattr(args, "on_card", None)   # a loan held on a credit card (oncard.py)
+    if on_card is not None:
+        fields["on_card"] = None if on_card == "none" else on_card
     for field in getattr(args, "clear", None) or []:
         if field in fields:
             raise manual.ManualError(f"--clear {field} and a new value for it can't be combined", field)
@@ -469,6 +485,12 @@ def _manual_line(m: dict) -> str:
                      if po["payoff_month"] else f"payoff: {po['method']}")
         if m["match_pattern"]:
             extra.append(f"matches {m['match_pattern']!r}")
+        oc = m.get("on_card")
+        if oc:
+            extra.append(f"on card #{oc['id']} {oc['name'] or ''}".rstrip()
+                         + (", counted in the card" if oc["counted"] else f" (counted on its own: {oc['reason']})"))
+    if m["kind"] == "credit_card" and m.get("instalments"):
+        extra.append(f"includes {report.money(m['instalments'], cents=True, currency=cur)} in instalments")
     if m["kind"] == "credit_card" and m.get("approx"):
         extra.append(f"approx: last set {report.money(m['entered_balance'], currency=cur)} on {m['balance_as_of']}, "
                      f"minus {report.money(m['matched_total'], currency=cur)} in {m['matched_count']} matched payment(s)")
@@ -519,8 +541,11 @@ def cmd_manual_list(args) -> int:
         return 0
     for m in s["accounts"]:
         emit(_manual_line(m))
+    held = s.get("on_cards") or {}
     emit(f"manual assets {report.money(s['assets'], currency=cur)}, liabilities {report.money(s['debts'], currency=cur)}, "
-         f"net {report.money(s['net'], currency=cur)}")
+         f"net {report.money(s['net'], currency=cur)}"
+         + (f" (loans held on a card, {report.money(held['total'], cents=True, currency=cur)}, are counted in the card)"
+            if held.get("count") else ""))
     return 0
 
 
@@ -1132,12 +1157,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--kind", required=True, choices=manual.KINDS)
     for flag, field, typ, help_ in MANUAL_FLAGS:
         s.add_argument(flag, dest=field, type=typ, help=help_)
+    s.add_argument("--on-card", dest="on_card", type=_on_card_arg, metavar="CARD_ID", help=ON_CARD_HELP)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_manual_add)
     s = msub.add_parser("edit", help="change fields of a manual account (a new --balance is true as of --as-of / today)")
     s.add_argument("id", type=int)
     for flag, field, typ, help_ in MANUAL_FLAGS:
         s.add_argument(flag, dest=field, type=typ, help=help_)
+    s.add_argument("--on-card", dest="on_card", type=_on_card_arg, metavar="CARD_ID|none", help=ON_CARD_HELP)
     s.add_argument("--clear", action="append", choices=CLEARABLE, metavar="FIELD",
                    help=f"unset an optional field (repeatable): {', '.join(CLEARABLE)}")
     s.add_argument("--use-estimate", action="store_true",

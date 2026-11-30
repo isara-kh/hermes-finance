@@ -17,7 +17,7 @@ from collections import defaultdict
 from datetime import date
 from typing import Any
 
-from . import alpaca, insights, manual
+from . import alpaca, insights, manual, oncard
 from .db import account_policy_sql
 
 _r = insights._r
@@ -285,7 +285,11 @@ def _matched(conn: sqlite3.Connection, row: sqlite3.Row, limit: int = 24) -> lis
 
 
 def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
+    """Loans & debt. A loan held on a credit card (oncard.py) is listed with its own balance, progress and payoff
+    (`on_card` names the card) but its balance is part of the card's: the card counts in full (its `instalments`: the
+    loans it holds), `total` and the loan group totals leave the loan out (`on_cards`: what they leave out)."""
     policy = set(insights.excluded_accounts(conn))
+    links = oncard.status(conn, policy)
     display = insights._display(conn)
     liab = {(r["account_id"]): r for r in conn.execute(
         "SELECT * FROM liabilities ORDER BY CASE kind WHEN 'credit' THEN 0 ELSE 1 END")}
@@ -322,7 +326,7 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
     for r in manual.rows(conn):
         if r["kind"] not in manual.LIABILITY_KINDS or insights.manual_nw_id(r["id"]) in policy:
             continue
-        m = manual.describe(conn, r, today)
+        m = manual.describe(conn, r, today, links=links)
         currency = (m.get("currency") or display).strip().upper()
         base = {"id": m["id"], "manual": True, "name": m["name"], "official_name": None, "institution": m["institution"],
                 "mask": None, "balance": m["balance"], "apr": m["interest_rate"], "updated_at": m["updated_at"],
@@ -334,7 +338,8 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
                           "min_payment": None, "due_date": None, "match_pattern": m["match_pattern"],
                           "auto_updates": m["auto_updates"], "approx": m["approx"], "entered_balance": m["entered_balance"],
                           "matched_total": m["matched_total"], "matched_count": m["matched_count"],
-                          "last_payment": m["last_payment"], "nudge": m["nudge"]})
+                          "last_payment": m["last_payment"], "nudge": m["nudge"],
+                          "instalments": m["instalments"], "instalment_loans": m["instalment_loans"]})
         elif r["kind"] == "loan":
             key = _loan_key(m["subtype"])
             loans.append({**base, "subtype": key, "type_label": LOAN_LABELS[key],
@@ -343,12 +348,14 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
                           "next_payment": m["next_payment"], "last_payment": m["last_payment"],
                           "payments": _matched(conn, r), "history": manual.history(conn, r["id"]),
                           "match_pattern": m["match_pattern"], "auto_updates": m["auto_updates"],
-                          "applied_count": m["applied_count"]})
+                          "applied_count": m["applied_count"], "on_card": m["on_card"]})
         else:
             others.append({**base, "subtype": m["subtype"]})
     cards_counted = [c for c in cards if c["counted"]]
     loans_counted = [l for l in loans if l["counted"]]
     others_counted = [o for o in others if o["counted"]]
+    held = {l["id"] for l in loans_counted if l["manual"] and (l.get("on_card") or {}).get("counted")}  # in a card
+    owed = lambda l: 0.0 if l["manual"] and l["id"] in held else l["balance"]  # noqa: E731
     cards_total = _r(sum(c["balance"] for c in cards_counted))
     limit_total = _r(sum(c["limit"] or 0 for c in cards_counted if c["limit"]))
     groups = []
@@ -365,14 +372,16 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
             continue
         orig = sum(l["original_amount"] for l in ls if l["original_amount"])
         left = sum(l["balance"] for l in ls if l["original_amount"])
+        on = [l for l in ls if l["manual"] and l["id"] in held]
         groups.append({"key": f"loan:{key}", "label": LOAN_LABELS[key], "count": len(ls),
-                       "total": _r(sum(l["balance"] for l in ls)), "original": _r(orig) if orig else None,
+                       "total": _r(sum(owed(l) for l in ls)), "original": _r(orig) if orig else None,
                        "paid_pct": _r(min(max((orig - left) / orig, 0), 1) * 100) if orig else None,
-                       "loans": [l["id"] for l in ls], "all_paid_off": all(l["paid_off"] for l in ls)})
+                       "loans": [l["id"] for l in ls], "all_paid_off": all(l["paid_off"] for l in ls),
+                       "on_cards": {"count": len(on), "total": _r(sum(l["balance"] for l in on))}})
     if others_counted:
         groups.append({"key": "other", "label": "Other debts", "count": len(others_counted),
                        "total": _r(sum(o["balance"] for o in others_counted))})
-    total = _r(cards_total + sum(l["balance"] for l in loans_counted) + sum(o["balance"] for o in others_counted))
+    total = _r(cards_total + sum(owed(l) for l in loans_counted) + sum(o["balance"] for o in others_counted))
     loan_monthly = _r(sum(l["monthly_payment"] or 0 for l in loans_counted if not l["paid_off"]))
     card_minimums = _r(sum(c["min_payment"] or 0 for c in cards_counted))
     upcoming = [{"date": c["due_date"], "name": c["name"], "institution": c["institution"], "kind": "card",
@@ -395,6 +404,7 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
         "groups": groups,
         "cards_total": cards_total,
         "cards_limit": limit_total,
+        "on_cards": {"count": len(held), "total": _r(sum(l["balance"] for l in loans_counted if l["manual"] and l["id"] in held))},
         "monthly": {"total": _r(loan_monthly + card_minimums), "loans": loan_monthly, "card_minimums": card_minimums},
         "upcoming": upcoming,
         "stats": {
