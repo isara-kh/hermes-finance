@@ -83,7 +83,8 @@ def test_every_extension_runs_once(browser, features):
     # + (0.5) reports, the Reports pages
     # + forecasthover, the Forecast chart's card for the day under the pointer
     # + (0.5) pdfimport, the PDF statement screens
-    assert browser.js("window.HF_EXT.length") == 21
+    # + oncard, a loan held on a credit card
+    assert browser.js("window.HF_EXT.length") == 22
     assert browser.problems() == []
 
 
