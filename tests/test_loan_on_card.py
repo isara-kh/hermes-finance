@@ -243,6 +243,21 @@ def test_reads_and_agent_tools_agree(conn, linked):
     assert tool_loans["inside_cards"] == 1200.0 and tool_loans["loans"][0]["on_card"]["id"] == linked["card"]
 
 
+def test_networth_custom_lists_the_loan_as_counted_in_its_card(conn, linked):
+    """`finance networth-custom`: the loan keeps its own balance, says which card it is counted in, and adds 0; the
+    counted rows' amounts add up to Custom's net."""
+    p = reads.networth_custom(conn, TODAY)
+    by = {a["id"]: a for a in p["accounts"]}
+    loan, card = by[nw_id(linked["loan"])], by[nw_id(linked["card"])]
+    assert (loan["balance"], loan["signed"], loan["counted_in"]) == (1200.0, 0.0, nw_id(linked["card"]))
+    assert (card["signed"], card["counted_in"]) == (-3000.0, None)
+    assert round(sum(a["signed"] for a in p["accounts"] if a["counted"]), 2) == p["custom"]["net"] == 2000.0
+    assert "in Example Card" in reads.networth_custom_text(p)
+    link(conn, {})   # no link: the loan counts on its own again
+    loan = next(a for a in reads.networth_custom(conn, TODAY)["accounts"] if a["id"] == nw_id(linked["loan"]))
+    assert (loan["signed"], loan["counted_in"]) == (-1200.0, None)
+
+
 def test_accounts_api_payload(conn, linked, client):
     app = App(config.db_path(), lambda: client, "127.0.0.1", 8765)
     app.today = lambda: TODAY

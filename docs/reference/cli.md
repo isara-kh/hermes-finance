@@ -520,8 +520,9 @@ account_id, or manual:<id>. An unknown id is an error and nothing is saved.
 
 JSON: {today, changed: true | false | null, excluded: [id], custom: {assets, debts, net}, all: {assets, debts, net},
        accounts: [{id, source: plaid|manual, name, mask, institution, kind, group, group_label, balance, signed,
-                   counted}]}
-  changed: null when nothing was asked to change.
+                   counted, counted_in}]}
+  changed: null when nothing was asked to change. counted_in: a loan held on a credit card (finance manual edit
+  --on-card): the card's id; its signed is 0, its balance being part of the card's (otherwise null).
 ```
 
 ## `finance account-policy` {#finance-account-policy}

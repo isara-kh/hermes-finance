@@ -552,7 +552,8 @@ def networth_custom(conn: sqlite3.Connection, today: date, changed: bool | None 
             "custom": {k: nw["custom"][k] for k in ("assets", "debts", "net")}, "all": {k: nw[k] for k in ("assets", "debts", "net")},
             "accounts": [{**{k: a[k] for k in ("id", "source", "name", "mask", "institution", "kind", "group", "currency")},
                           "group_label": labels[a["group"]], "balance": _r(a["balance"]), "signed": a["signed"],
-                          "excluded": a["excluded"], "counted": a["counted"] and a["id"] not in left} for a in accounts]}
+                          "excluded": a["excluded"], "counted": a["counted"] and a["id"] not in left,
+                          "counted_in": a["counted_in"]} for a in accounts]}   # a loan held on a card: the card's id
 
 
 def valuation_json(m: dict[str, Any]) -> dict[str, Any]:
@@ -937,7 +938,10 @@ def networth_custom_text(p: dict[str, Any]) -> str:
     q = lambda x: _m(x, p.get("currency"))
     c, n = p["custom"], len(p["excluded"])
     state = {True: "Saved. ", False: "No change. ", None: ""}[p["changed"]]
-    rows = [["yes" if a["counted"] else "no", a["group_label"], account_label(a["name"], a["mask"]), q(a["signed"]), a["id"]]
+    names = {a["id"]: a["name"] for a in p["accounts"]}
+    rows = [["yes" if a["counted"] else "no", a["group_label"], account_label(a["name"], a["mask"]),
+             q(a["signed"]) + (f" (its {q(a['balance'])} is in {names.get(a['counted_in'], 'its card')})"
+                               if a.get("counted_in") else ""), a["id"]]
             for a in p["accounts"]]
     return "\n".join([f"{state}Custom net worth {q(c['net'])}: own {q(c['assets'])}, owe {q(c['debts'])} "
                       f"({n} of {len(p['accounts'])} account{'s' if len(p['accounts']) != 1 else ''} not counted; "

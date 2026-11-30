@@ -1254,10 +1254,12 @@ def networth_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     keeps an account the account policy leaves out, marked `excluded` (policy) and `counted` (not policy-excluded), so
     Custom can always validate and save its own preference. Totals use counted_networth_accounts(). id is the one
     networth_excluded stores; kind is the Plaid type or the manual kind; group the Accounts page group; balance is
-    positive for debts too, signed negative."""
+    positive for debts too, signed negative. A loan held on a credit card (oncard.py) keeps its own balance, signed 0
+    (what it adds: its money is in the card's balance) and counted_in its card's id; every other account counted_in None."""
     out = []
     policy = set(excluded_accounts(conn))
     display = _display(conn)
+    held = oncard.counted(conn, policy)   # {loan id: card id}
     for a in [*conn.execute(
             """SELECT a.account_id, a.name, a.mask, a.type, a.current_balance, a.iso_currency,
                       i.institution_name, i.institution_id
@@ -1271,7 +1273,7 @@ def networth_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         out.append({"id": a["account_id"], "source": "plaid", "name": a["name"], "mask": a["mask"],
                     "institution": a["institution_name"] or a["institution_id"], "kind": a["type"],
                     "group": GROUP_OF_TYPE[a["type"]], "balance": bal, "excluded": excluded, "counted": not excluded,
-                    "currency": currency, "foreign": currency != display,
+                    "currency": currency, "foreign": currency != display, "counted_in": None,
                     "signed": _r(bal if a["type"] in ASSET_TYPES else -bal)})
     for m in conn.execute("SELECT id, name, institution, kind, balance, currency FROM manual_accounts "
                           "WHERE archived_at IS NULL ORDER BY id"):
@@ -1282,7 +1284,8 @@ def networth_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                     "institution": m["institution"], "kind": m["kind"], "group": GROUP_OF_KIND[m["kind"]],
                     "balance": m["balance"], "excluded": excluded, "counted": not excluded,
                     "currency": currency, "foreign": currency != display,
-                    "signed": _r(m["balance"] if m["kind"] in MANUAL_ASSET_KINDS else -m["balance"])})
+                    "counted_in": manual_nw_id(held[m["id"]]) if m["id"] in held else None,
+                    "signed": 0.0 if m["id"] in held else _r(m["balance"] if m["kind"] in MANUAL_ASSET_KINDS else -m["balance"])})
     return out
 
 

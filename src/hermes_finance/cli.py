@@ -1379,8 +1379,9 @@ account_id, or manual:<id>. An unknown id is an error and nothing is saved.
 
 JSON: {today, changed: true | false | null, excluded: [id], custom: {assets, debts, net}, all: {assets, debts, net},
        accounts: [{id, source: plaid|manual, name, mask, institution, kind, group, group_label, balance, signed,
-                   counted}]}
-  changed: null when nothing was asked to change."""
+                   counted, counted_in}]}
+  changed: null when nothing was asked to change. counted_in: a loan held on a credit card (finance manual edit
+  --on-card): the card's id; its signed is 0, its balance being part of the card's (otherwise null)."""
 BILLS_EPILOG = """From the Recurring page's detector (weekly, every 2 weeks, monthly, every 2 / 3 / 6 months and yearly charges with
 stable amounts; a utility whose amount changes by its schedule alone) and the bills you track by hand (finance bills
 track). A bill is the merchant, not the account. Lists the ones expected within --next days, plus any whose expected
