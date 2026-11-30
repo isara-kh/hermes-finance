@@ -728,7 +728,10 @@
         onclick: () => updateTx({category: f.category.filter((x) => x !== c)}, true)}, c, icon('x'))), bank];
     },
     closeTx: () => {},      // (txmeta.js): a page change closes the transaction sheet too
-    txLoaded: () => {}};
+    txLoaded: () => {},
+    // (oncard.js: a loan held on a credit card) the balance a manual account adds to the totals (a loan inside its card's
+    // balance: 0); its note where it's shown (where: row | sheet | debt | panel); a group's note (accounts | debt)
+    counted: (m) => m.balance, manualNote: () => null, groupNote: () => null};
 
   // Explanations stay out of the main reading path. Short help supports hover/focus/tap;
   // lists use a labelled, scrollable non-modal popover with outside/Escape dismissal.
@@ -2189,7 +2192,8 @@
     return sideGroup('accts-manual', {
       label: 'Added by you',
       link: h('a', {class: 'link', href: '#/accounts'}, ibadge('pencil', RGB.warn, 'xs'), h('span', {class: 'nm'}, 'Added by you'),
-        h('span', {class: 'v'}, money(sum(items.filter((m) => !m.excluded && (m.currency || CUR.code) === CUR.code), (m) => m.signed)))),
+        h('span', {class: 'v'}, money(sum(items.filter((m) => !m.excluded && (m.currency || CUR.code) === CUR.code),
+          (m) => (m.liability ? -1 : 1) * HOOKS.counted(m))))),
     }, rows, false);
   }
 
@@ -2465,6 +2469,7 @@
     const err = h('div', {class: 'ferr', id: eid, role: 'alert'});
     let control;
     let get;
+    if (f.render) return f.render(f, value, kind, {id, eid, lab, err});   // an extension's own field (oncard.js)
     if (f.type === 'loan') {  // a vehicle / property: the manual loan it's financed by (its equity), or none
       const loans = ((S.accounts && S.accounts.manual) || []).filter((m) => m.kind === 'loan' && !m.archived_at);
       const sel = h('select', {id, name: f.key, 'aria-describedby': eid},
@@ -2564,6 +2569,7 @@
   // Validate one field like the server does; returns [value, error].
   function checkField(f, raw, kind) {
     const year = new Date().getFullYear();
+    if (f.check) return f.check(raw);   // an extension's own field (oncard.js)
     if (f.type === 'chips') return raw ? [raw, null] : [null, `Pick a ${f.label.toLowerCase()}`];
     if (f.type === 'currency') {
       const c = String(raw || '').trim().toUpperCase();
@@ -2786,6 +2792,7 @@
     .replace(/ \([A-Z_]+=\d in the \.env\)/, '');  // "Carfax is switched off (CARFAX_ENABLED=0 in the .env)" -> no env var text
 
   function sameValue(f, value, old) {
+    if (f.same) return f.same(value, old);   // an extension's own field (oncard.js)
     if (value == null || old == null) return value == null && old == null;
     if (f.type === 'money') return Math.round(value * 100) === Math.round(old * 100);
     if (f.type === 'pct' || f.type === 'year' || f.type === 'loan') return Number(value) === Number(old);
@@ -2977,7 +2984,7 @@
         h('div', {class: 'w2'}, h('span', {}, 'Match payments from'),
           loan.match_pattern ? h('b', {}, h('span', {class: 'mono'}, loan.match_pattern)) : h('b', {class: 'mut'}, 'Not set')),
         h('div', {class: 'w2'}, h('span', {}, 'Balance entered'), h('b', {}, `${fmtDate(loan.balance_as_of, true)}${loan.applied_count
-          ? ` · ${plural(loan.applied_count, 'payment')} taken off since` : ''}`))),
+          ? ` · ${plural(loan.applied_count, 'payment')} taken off since` : ''}`)), HOOKS.manualNote(loan, 'panel')),
       loan.apr == null ? h('div', {class: 'hint'}, 'APR not set, whole payment counted as principal.') : null,
       h('h4', {}, icon('checkc'), 'Matched payments', loan.payments.length ? h('span', {class: 'pill sm', style: {'margin-left': 'auto'}},
         `${loan.payments.length} found`) : null),
@@ -4096,7 +4103,7 @@
         h('p', {}, accountCounted(id)), accountTrend(m.spark, m.liability)
       ], {key: 'manual-account', long: true})),
       accountMeta(id, [fact], rest, h('span', {class: 'chip2'}, 'Manual')),
-      credit && !!m.balance && ratio != null ? accountBar(ratio) : null),
+      credit && !!m.balance && ratio != null ? accountBar(ratio) : null, HOOKS.manualNote(m, 'row')),
     h('span', {class: 'rt'}, h('span', {class: `amt v${m.liability && m.signed < 0 ? ' bad' : ''}`,
       title: m.approx ? 'Approximate: purchases since the balance you set are not seen' : null},
     `${m.approx ? '≈ ' : ''}${money2(m.signed)}`)));
@@ -4251,6 +4258,7 @@
           extra.push(h('div', {class: 'note'}, icon('info'), h('span', {}, `Using ${Math.round((used / lim) * 100)}% of ${money(lim)} in limits. Under 30% is great.`)));
         }
       }
+      extra.push(HOOKS.groupNote(g, 'accounts', manualBy[g.key] || []));
       if (!rows.length && emptyAdd[g.key]) {
         const step = emptyAdd[g.key];
         return h('div', {class: 'card emptyg', dataset: {emptyGroup: g.key}},
@@ -4333,7 +4341,7 @@
     // countable here (it stays manageable on Accounts). The count below names it so the total stays honest.
     const policyExcluded = d.manual.filter((m) => !m.archived_at && m.excluded).length;
     const mine = d.manual.filter((m) => !m.archived_at && !m.excluded).map((m) => ({id: manualNwId(m.id), group: m.group, name: m.name, mask: null,
-      balance: m.balance, sub: [KIND[m.kind].label, m.institution].filter(Boolean).join(' · '),
+      balance: HOOKS.counted(m), sub: [KIND[m.kind].label, m.institution, HOOKS.manualNote(m, 'sheet')].filter(Boolean).join(' · '),
       art: () => manualChip(m.institution, 's') || ibadge(KIND[m.kind].i, KIND[m.kind].c, 's')}));
     for (const r of [...plaid, ...mine]) {
       const x = groups.find((y) => y.g.key === r.group);
@@ -5034,6 +5042,7 @@
       kids.push(h('div', {class: 'meta'}, paid != null ? h('span', {}, h('b', {class: 'accc'}, `${Math.round(g.paid_pct)}% paid off`), ` of ${money(g.original)}`) : null,
         loans.map((l) => l.manual ? h('button', {class: 'lnk', type: 'button', dataset: {loan: String(l.id)}}, l.name) : h('span', {}, l.name))));
     }
+    kids.push(HOOKS.groupNote(g, 'debt', loans));
     return h('div', {class: 'dg'}, kids);
   }
 
@@ -5090,7 +5099,8 @@
       ...d.loans.map((l) => ({kind: 'loan', id: l.id, manual: l.manual, name: l.name, inst: l.institution, instId: l.institution_id, sub_kind: l.subtype, bal: l.balance, apr: l.apr,
         monthly: l.paid_off ? null : l.monthly_payment, months: l.paid_off ? 0 : l.payoff.payments_left, paid: l.paid_off,
         currency: l.currency, counted: l.counted,
-        sub: l.paid_off ? 'Paid off' : `${l.type_label}${l.paid_pct != null ? ` · ${Math.round(l.paid_pct)}% paid off` : ''}`})),
+        sub: [l.paid_off ? 'Paid off' : `${l.type_label}${l.paid_pct != null ? ` · ${Math.round(l.paid_pct)}% paid off` : ''}`,
+          HOOKS.manualNote(l, 'debt')].filter(Boolean).join(' · ')})),
       ...d.other.map((o) => ({kind: 'other', id: o.id, manual: true, name: o.name, inst: null, bal: o.balance, apr: null, monthly: null,
         months: null, sub: o.subtype || 'Other debt', currency: o.currency, counted: o.counted})),
     ];
@@ -5236,6 +5246,7 @@
     help, helpBills, toast, hideToast, card, small, msgBox, emptyNote, ghostRow, skel, skeleton, errorCard, pack, lnk, hashFor, parseHash,
     route, refresh, syncNow, ensureAccounts, ensureCategories, categoriesChanged, loadAccounts, loadCounts, parseAmount, reloadBudgets, updateTx, loadTx,
     txParams, txWindowParams, txFiltered, slotInfo, opt, openAdd, connectBank, notCounted, leftOut, worthOf, customMode, applyCap, capEditor,
+    FORMS, manualChip,
     field: (...a) => field(...a), checkField: (...a) => checkField(...a)};
   for (const ext of window.HF_EXT || []) {
     try {
