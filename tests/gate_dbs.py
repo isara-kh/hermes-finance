@@ -32,7 +32,9 @@ checks run against. No real data, no Plaid.
            month's unused cap rolls in) and Other Transport (overspent: nothing rolls), and the Alpaca live account (a week of
            ACTIVE snapshots with two positions and cash, its cached site icon); and TASK-21's bills (add_bills): a gas
            bill whose amount changes, LADWP tracked by hand every 2 months with its usual amount, a pending agent change;
-           and TASK-22f's payment in transit (add_transit): $212.34 from Nova Checking to the Chase card ••3591 yesterday
+           and TASK-22f's payment in transit (add_transit): $212.34 from Nova Checking to the Chase card ••3591 yesterday;
+           and a loan held on a credit card (add_loan_on_card): the manual Example Card's balance includes the $900 left
+           on a 0% Tyre plan billed through it, listed under Loans and counted once, in the card
   (only full and features have a saved Custom selection: on the other four the first read saves TASK-14's "Cash & debts" one)
 
     uv run python tests/gate_dbs.py /tmp/some-dir        # writes full.db, nocaps.db, empty.db, ... there
@@ -446,6 +448,17 @@ def add_features(conn, today: date) -> None:
                      (alpaca.INSTITUTION_ID, "Alpaca", logo_png(48), "site", None, alpaca.SITE))
     add_bills(conn, today)
     add_transit(conn, today)
+    add_loan_on_card(conn, today)
+
+
+def add_loan_on_card(conn, today: date) -> None:
+    """A loan held on a credit card (oncard.py): the Example Card owes $1,650.40, $900.00 of it the rest of a 0% Tyre plan
+    (6 x $300.00, three billed) that the bank counts in the card's balance. The plan is a manual loan linked to the card,
+    so the totals count the card in full and the plan not at all, and both rows say so."""
+    card = manual.create(conn, {"kind": "credit_card", "name": "Example Card", "institution": "Nova", "credit_limit": 6000.0,
+                                "balance": 1650.40}, today)
+    manual.create(conn, {"kind": "loan", "name": "Tyre plan", "institution": "Nova", "subtype": "bnpl", "interest_rate": 0,
+                         "original_amount": 1800.0, "balance": 900.0, "monthly_payment": 300.0, "on_card": card["id"]}, today)
 
 
 def add_transit(conn, today: date) -> None:

@@ -45,6 +45,13 @@ every bill's fields too; the monthly totals re-normalized here (amount x how oft
 worked out again from the database; "last paid from" = the account of its last charge; each Recurring row's "~$X est."
 and "usually $a–b" (exact amounts otherwise), its schedule and outlier tag; calendar chips of a changing bill in whole
 dollars.
+
+A loan held on a credit card (check_on_card; oncard.py, the `features` DB's Tyre plan inside the Example Card): the loans
+held on a card are exactly the saved `loan_on_card` links that apply (re-read from the database and the rule applied
+again here: both active, a loan and a credit card, neither excluded by the account policy, one currency); each counts
+nothing on its own and is counted once, in its card: every total above leaves it out, the card's `instalments` and the
+groups' `on_cards` / `instalments` are its balance, the debt groups add up to the debts on Accounts and on Loans & debt,
+and the rows and group notes on both pages say where it is counted.
 """
 from __future__ import annotations
 
@@ -477,7 +484,14 @@ DOM = {
         card: (() => { const c = r.closest('.card'); return c ? T(c.querySelector('h3 .ttl')) : null; })()};
     }),
     snw: T(document.getElementById('snw')), sas: T(document.getElementById('sas')), sli: T(document.getElementById('sli')),
-    nwn: T(document.getElementById('nwn')), pcts: pcts(), charts: charts()};
+    nwn: T(document.getElementById('nwn')),
+    // a loan held on a credit card (oncard.js): each row's third line, and the note under the Loans card; the sidebar's
+    // "Added by you" figure
+    oncard: [...document.querySelectorAll('#page .li.r2 .ocl')].map((l) => ({account: l.closest('.li').dataset.account,
+      text: T(l), card: l.dataset.onCard || null, instalments: l.dataset.instalments || null})),
+    oncard_notes: [...document.querySelectorAll('#page .acctgrp .ocn')].map((n) => ({text: T(n), total: n.dataset.onCards})),
+    side_manual: T(document.querySelector('#side .bank .row .link[href="#/accounts"] .v')),
+    pcts: pcts(), charts: charts()};
 })()""",
     "investments": r"""(() => {
   const top = [...document.querySelectorAll('#page .card')].find((c) => T(c.querySelector('h3 .ttl')) === 'Total investments');
@@ -505,7 +519,9 @@ DOM = {
   const total = cardBy('Total owed');
   return {total: total ? T(total.querySelector('.big')) : null, sub: total ? T(total.querySelector('.sub')) : null,
     util: T(document.querySelector('#page .dg .meta b')), rows: [...document.querySelectorAll('#page .dl:not(.hdr)')].map((r) => ({name: T(r.querySelector('.grow > b')),
-      sub: T(r.querySelector('.grow > span')), bal: T(r.querySelector('.bal'))})), pcts: pcts(), charts: charts()};
+      sub: T(r.querySelector('.grow > span')), bal: T(r.querySelector('.bal'))})),
+    oncard_notes: [...document.querySelectorAll('#page .dg .ocm')].map((n) => ({text: T(n), total: n.dataset.onCards})),
+    pcts: pcts(), charts: charts()};
 })()""",
 }
 
@@ -730,8 +746,9 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     plaid_assets = sum(a["current"] or 0 for i in nw["institutions"] for a in i["accounts"] if a["type"] in ("depository", "investment"))
     plaid_debts = sum(a["current"] or 0 for i in nw["institutions"] for a in i["accounts"] if a["type"] in ("credit", "loan"))
     live = [m for m in acc["manual"] if not m["archived_at"]]
+    held = on_card_ids(acc)   # loans held on a credit card: in their card's balance, never counted on their own
     own = plaid_assets + sum(m["balance"] for m in live if not m["liability"])
-    owe_accounts = plaid_debts + sum(m["balance"] for m in live if m["liability"])
+    owe_accounts = plaid_debts + sum(m["balance"] for m in live if m["liability"] and m["id"] not in held)
     A.eq("own = banks + manual assets + investments + vehicles/property (sum of every asset account)", nw["assets"], own)
     owe = debt["total"]
     # TASK-22: a card payment in transit counts as paid (the net's debts are lower by it; accounts keep the banks' balances)
@@ -739,8 +756,10 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     if transit:
         A.eq("Overview API payments in transit = Accounts API (TASK-22)", ov["net_worth"].get("in_transit"), nw["in_transit"])
     A.eq("owe = Loans & debt total (less payments in transit)", nw["debts"], owe - transit)
-    A.eq("Loans & debt total = cards + loans + other", owe,
-         sum(c["balance"] for c in debt["cards"]) + sum(l["balance"] for l in debt["loans"]) + sum(o["balance"] for o in debt["other"]))
+    A.eq("Loans & debt total = cards + loans + other (a loan held on a card counted in the card)", owe,
+         sum(c["balance"] for c in debt["cards"]) + sum(l["balance"] for l in debt["loans"]
+                                                    if not (l["manual"] and l["id"] in held))
+         + sum(o["balance"] for o in debt["other"]))
     A.eq("Loans & debt total = every liability account", owe, owe_accounts)
     A.eq("net worth = own - owe", nw["net"], own - owe + transit)
     A.eq("Overview API net worth = Accounts API", ov["net_worth"]["net"], nw["net"])
@@ -785,6 +804,7 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
         A.eq("Loans & debt page says 'Nothing owed' only when nothing is owed", owe, 0.0)
 
     check_worth_modes(A, ov, acc, debt, dom, cli, settings, S.fresh("/api/settings"), db)
+    check_on_card(A, acc, debt, dom, db, cli)
     check_values(A, acc, dom, db, cli)
     check_details(A, acc, details, dom, db)
 
@@ -1874,6 +1894,112 @@ LEFT_OUT = ("investments", "vehicles", "property", "other_assets")   # the group
 TYPE_GROUP = {"depository": "cash", "investment": "investments", "credit": "cards", "loan": "loans"}
 
 
+def on_card_ids(acc: dict) -> set[int]:
+    """The manual loans the Accounts API says are held on a credit card, counted there (oncard.py)."""
+    return {m["id"] for m in acc["manual"] if not m["archived_at"] and (m.get("on_card") or {}).get("counted")}
+
+
+def saved_on_card(db: Path) -> set[int]:
+    """The loans held on a card, worked out again from the database file (read-only): the loan_on_card setting's entries
+    (a JSON object {"<loan id>": <card id>}; anything else is no link) whose loan is an active manual loan and card an
+    active manual credit card, neither in the account policy, both in one currency."""
+    conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+    try:
+        def setting(key: str, default: str) -> object:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            try:
+                return json.loads(row[0]) if row else json.loads(default)
+            except (TypeError, ValueError):
+                return json.loads(default)
+        raw = setting("loan_on_card", "{}")
+        policy = setting("excluded_accounts", "[]")
+        policy = {x for x in policy if isinstance(x, str)} if isinstance(policy, list) else set()
+        display = setting("region.currency", '"USD"')
+        display = display.strip().upper() if isinstance(display, str) and display.strip() else "USD"
+        rows = {r[0]: r for r in conn.execute("SELECT id, kind, archived_at, currency FROM manual_accounts")}
+    finally:
+        conn.close()
+    cur = lambda r: (r[3] or "").strip().upper() or display  # noqa: E731
+    out = set()
+    for k, v in (raw.items() if isinstance(raw, dict) else ()):
+        if not re.fullmatch(r"[1-9][0-9]{0,8}", k) or isinstance(v, bool) or not isinstance(v, int):
+            continue
+        loan, card = rows.get(int(k)), rows.get(v)
+        if (loan and card and loan[1] == "loan" and card[1] == "credit_card" and not loan[2] and not card[2]
+                and f"manual:{loan[0]}" not in policy and f"manual:{card[0]}" not in policy and cur(loan) == cur(card)):
+            out.add(loan[0])
+    return out
+
+
+def check_on_card(A: Audit, acc: dict, debt: dict, dom: dict, db: Path | None, cli: dict) -> None:
+    """A loan held on a credit card (oncard.py): counted once, in its card. See the module docstring."""
+    A.sect("loans held on a credit card (counted once, in the card)")
+    nw = acc["net_worth"]
+    live = {m["id"]: m for m in acc["manual"] if not m["archived_at"]}
+    display = debt["currency"]
+    shown = lambda m: (m.get("currency") or display) == display and not m.get("excluded")  # noqa: E731
+    held = on_card_ids(acc)
+    if db:
+        A.eq("the loans held on a card = the saved links that apply (the setting re-read from the DB, the rule applied again)",
+             sorted(held), sorted(saved_on_card(db)))
+    total = r2(sum(live[i]["balance"] for i in held))
+    in_transit = r2(sum(e["amount"] for e in nw.get("in_transit") or []))
+    loans_g = next((g for g in nw["breakdown"] if g["key"] == "loans"), {})
+    cards_g = next((g for g in nw["breakdown"] if g["key"] == "cards"), {})
+    A.eq("Accounts API: the Loans group's on_cards = the loans held on a card (count, balance)",
+         [(loans_g.get("on_cards") or {}).get("count"), (loans_g.get("on_cards") or {}).get("total")], [len(held), total])
+    A.eq("Accounts API: the Credit cards group's instalments = the same balance", cards_g.get("instalments"), total)
+    A.eq("Accounts API: the debt groups add up to the debts (plus the payments in transit)",
+         sum(g["total"] for g in nw["breakdown"] if not g["asset"]), nw["debts"] + in_transit)
+    A.eq("Accounts API: manual debts = the manual liabilities less the loans held on a card", nw["manual"]["debts"],
+         sum(m["balance"] for m in live.values() if m["liability"] and m["id"] not in held and shown(m)))
+    for c in (m for m in live.values() if m["kind"] == "credit_card"):
+        mine = [i for i in held if live[i]["on_card"]["id"] == c["id"]]
+        A.eq(f"{c['name']}: instalments = the balances of the loans it holds", c.get("instalments"),
+             r2(sum(live[i]["balance"] for i in mine)))
+    for i in held:
+        oc = live[i]["on_card"]
+        card = live.get(oc["id"])
+        A.ok(f"{live[i]['name']}: its card is an active manual credit card", card is not None and card["kind"] == "credit_card",
+             got=card and card["kind"], want="credit_card")
+        A.eq(f"{live[i]['name']}: on_card names its card", oc["name"], card and card["name"])
+    A.eq("Loans & debt API: the groups add up to its total", sum(g["total"] for g in debt["groups"]), debt["total"])
+    A.eq("Loans & debt API: on_cards = the loans held on a card", [(debt.get("on_cards") or {}).get("count"),
+         (debt.get("on_cards") or {}).get("total")], [len(held), total])
+    A.eq("Loans & debt API: each loan held on a card keeps its own balance and names its card",
+         sorted((l["id"], l["balance"], (l.get("on_card") or {}).get("id")) for l in debt["loans"]
+                if l["manual"] and l["id"] in held),
+         sorted((i, live[i]["balance"], live[i]["on_card"]["id"]) for i in held))
+    A.eq("Loans & debt API: the loan groups' on_cards add up to on_cards",
+         r2(sum((g.get("on_cards") or {}).get("total", 0) for g in debt["groups"] if g["key"].startswith("loan:"))), total)
+    if cli.get("networth") is not None:
+        out = cli["networth"]
+        g = next((x for x in out.get("groups", []) if x["key"] == "loans"), {})
+        A.eq("finance networth --json: the Loans group's on_cards = the API's", g.get("on_cards"), loans_g.get("on_cards"))
+        A.eq("finance networth --json: each loan held on a card names its card",
+             sorted((a["id"], (a.get("on_card") or {}).get("id")) for a in g.get("accounts", []) if a["id"] in held),
+             sorted((i, live[i]["on_card"]["id"]) for i in held))
+    # the pages
+    acc_d = dom.get("accounts") or {}
+    rows = {x["account"]: x for x in acc_d.get("oncard") or []}
+    A.eq("Accounts page: a loan held on a card says where it's counted (its row's third line)",
+         sorted((k, v["text"]) for k, v in rows.items() if v["card"]),
+         sorted((f"manual:{i}", f"Inside {live[live[i]['on_card']['id']]['name']} · counted there") for i in held))
+    A.eq("Accounts page: a card holding loans says how much of its balance they are",
+         sorted((k, money(v["text"])) for k, v in rows.items() if v["instalments"]),
+         sorted((f"manual:{c['id']}", c["instalments"]) for c in live.values() if c["kind"] == "credit_card"
+                and c.get("instalments")))
+    A.eq("Accounts page: the Loans card's note = the balance held on cards",
+         [money(n["text"]) for n in acc_d.get("oncard_notes") or []], [total] if held else [])
+    if live:   # (the sidebar's "Added by you" row is there only with a manual account)
+        A.eq("Accounts page: the sidebar's 'Added by you' = the manual accounts, each counted once (whole dollars)",
+             money(acc_d.get("side_manual")), r2(sum(-m["balance"] if m["liability"] else m["balance"] for m in live.values()
+                                                   if m["id"] not in held and shown(m))), tol=0.5)
+    debt_d = dom.get("debt") or {}
+    A.eq("Loans & debt page: the loan groups' notes = the balance held on cards",
+         r2(sum(money(n["text"]) or 0 for n in debt_d.get("oncard_notes") or [])), total)
+
+
 def custom_points(db: Path, days: list[str], excluded: set[str]) -> dict[str, tuple[float, float]]:
     """Custom's (assets, debts) on each history day, from the DB file (read-only), written again: each connected Plaid
     account's latest real snapshot on or before the day, each manual account's latest balance row on or before it; none
@@ -1930,10 +2056,13 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
     c = nw.get("custom") or {}
     sel = set(settings.get("networth_excluded") or [])
     live = [m for m in acc["manual"] if not m["archived_at"]]
-    # (id, group, balance, asset?, name, shown in the sidebar without "show all")
+    held = on_card_ids(acc)
+    # (id, group, balance counted, asset?, name, shown in the sidebar without "show all", its own balance): a loan held on
+    # a credit card counts 0 (its money is in the card's balance), its own balance stays what it is
     accts = [(a["account_id"], TYPE_GROUP[a["type"]], a["current"] or 0, a["type"] in ("depository", "investment"), a["name"],
-              abs(a["current"] or 0) >= 1) for i in nw["institutions"] for a in i["accounts"] if a["type"] in TYPE_GROUP]
-    accts += [(f"manual:{m['id']}", m["group"], m["balance"], not m["liability"], m["name"], True) for m in live]
+              abs(a["current"] or 0) >= 1, a["current"] or 0) for i in nw["institutions"] for a in i["accounts"] if a["type"] in TYPE_GROUP]
+    accts += [(f"manual:{m['id']}", m["group"], 0.0 if m["id"] in held else m["balance"], not m["liability"], m["name"], True,
+               m["balance"]) for m in live]
     counted = [x for x in accts if x[0] not in sel]
     left = [x for x in accts if x[0] in sel]
     c_assets = sum(x[2] for x in counted if x[3])
@@ -1949,7 +2078,7 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
     A.eq("Custom's accounts left out = the saved selection's current accounts",
          sorted(x["id"] for x in c.get("excluded", [])), sorted(x[0] for x in left))
     A.eq("Custom's accounts left out: name and balance", sorted((x["name"], x["balance"]) for x in c.get("excluded", [])),
-         sorted((x[4], round(x[2], 2)) for x in left))
+         sorted((x[4], round(x[6], 2)) for x in left))
     for g in nw["breakdown"]:
         mine = [x for x in counted if x[1] == g["key"]]
         A.eq(f"{g['label']}: Custom counts {len(mine)} of its accounts, their total",
@@ -1959,7 +2088,7 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
     brief = lambda b: b and [b.get("assets"), b.get("debts"), b.get("net"), [x["id"] for x in b.get("excluded", [])]]  # noqa: E731
     A.ok("Overview API custom = Accounts API custom (the whole block)", ov["net_worth"].get("custom") == c,
          got=brief(ov["net_worth"].get("custom")), want=brief(c))
-    want_points = custom_points(db, [p["date"] for p in nw["history"]], sel) if db else {}
+    want_points = custom_points(db, [p["date"] for p in nw["history"]], sel | {f"manual:{i}" for i in held}) if db else {}
     for p in nw["history"]:
         A.eq(f"history {p['date']}: custom_net = custom_assets - custom_debts", p.get("custom_net"),
              (p.get("custom_assets") or 0) - (p.get("custom_debts") or 0))
