@@ -108,7 +108,7 @@ Conventions every query relies on:
 | `plaid.py`, `link.py`, `sync.py`, `syncnow.py` | Plaid client; Link and the duplicate guard; sync; Sync now and refresh |
 | `classify.py`, `rulebook.py`, `ai.py` | Rules and Plaid defaults; the rules manager; the AI queue and apply |
 | `insights.py`, `portfolio.py`, `reads.py` | Budgets, recurring, cash flow, net worth; investments and debt; the read commands |
-| `manual.py`, `importer.py`, `importfile.py` | Manual accounts and loan / card payment matching; CSV, OFX and QFX import |
+| `manual.py`, `oncard.py`, `importer.py`, `importfile.py` | Manual accounts and loan / card payment matching, loans held on a credit card (counted once, in the card); CSV, OFX and QFX import |
 | `bills.py`, `billcal.py`, `goals.py`, `rollover.py`, `txmeta.py`, `transit.py` | Tracked bills, the bills calendar, goals, budget rollover, splits / notes / tags, payments in transit |
 | `valuation.py`, `photos.py`, `usage.py`, `cdp_client.py` | Car and home values; their pictures; the monthly call caps; the local Chrome client for Carfax |
 | `logos.py`, `alpaca.py` | Bank and holding logos; the read-only Alpaca account |

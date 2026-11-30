@@ -350,7 +350,7 @@ usage: finance manual add [-h] --kind
                           [--vehicle-year VEHICLE_YEAR] [--vin VIN] [--vehicle-trim VEHICLE_TRIM]
                           [--mileage MILEAGE] [--zip ZIP_CODE] [--condition VEHICLE_CONDITION]
                           [--address ADDRESS] [--loan LINKED_LOAN_ID] [--as-of BALANCE_AS_OF]
-                          [--json]
+                          [--on-card CARD_ID] [--json]
 
 options:
   -h, --help            show this help message and exit
@@ -395,6 +395,9 @@ options:
                         equity)
   --as-of BALANCE_AS_OF
                         YYYY-MM-DD the balance was true (default: today)
+  --on-card CARD_ID     loans: the id of the manual credit card it's billed through, whose balance
+                        already includes what's left on it (an instalment plan): counted once, in
+                        the card; none to unlink
   --json
 ```
 
@@ -409,7 +412,7 @@ usage: finance manual edit [-h] [--name NAME] [--institution INSTITUTION] [--sub
                            [--vehicle-year VEHICLE_YEAR] [--vin VIN] [--vehicle-trim VEHICLE_TRIM]
                            [--mileage MILEAGE] [--zip ZIP_CODE] [--condition VEHICLE_CONDITION]
                            [--address ADDRESS] [--loan LINKED_LOAN_ID] [--as-of BALANCE_AS_OF]
-                           [--clear FIELD] [--use-estimate] [--json]
+                           [--on-card CARD_ID|none] [--clear FIELD] [--use-estimate] [--json]
                            id
 
 positional arguments:
@@ -457,6 +460,10 @@ options:
                         equity)
   --as-of BALANCE_AS_OF
                         YYYY-MM-DD the balance was true (default: today)
+  --on-card CARD_ID|none
+                        loans: the id of the manual credit card it's billed through, whose balance
+                        already includes what's left on it (an instalment plan): counted once, in
+                        the card; none to unlink
   --clear FIELD         unset an optional field (repeatable): institution, subtype, credit_limit,
                         interest_rate, original_amount, monthly_payment, match_pattern,
                         vehicle_make, vehicle_model, vehicle_year, vin, vehicle_trim, mileage,

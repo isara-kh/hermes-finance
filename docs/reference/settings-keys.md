@@ -33,6 +33,7 @@ Every setting the app stores, one JSON value per key in the database's `settings
 | `region.week_start` | `"sun"` | shown |
 | `region.budget_month_start` | `1` | shown |
 | `appearance.theme` | `"dark"` | shown |
+| `ui.hide_plaid` | `false` | shown |
 | `access.mode` | `null` | internal |
 | `access.proxy_header` | `"Tailscale-User-Login"` | internal |
 | `access.allowed_identities` | `[]` | internal |

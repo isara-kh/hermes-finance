@@ -28,8 +28,8 @@ All commands run as `uv run finance <cmd>` in the checkout. From another directo
 | `ai-queue [--max-groups N]` | Save a run of transactions that still need an AI look, grouped by merchant (oldest first, default 250 groups), and print it as compact JSON. See [Daily AI classification](#daily-ai-classification). |
 | `ai-apply FILE [--dry-run]` | Apply the AI's decisions for a run: validated, in one SQLite transaction, once per run. Prints the summary JSON. |
 | `manual list [--json] [--archived]` | [Manual accounts](#manual-accounts-and-loans) (what Plaid can't see) with their signed values, freshness and loan progress, plus totals. |
-| `manual add --kind K [--name] [--institution] [--subtype] [--balance] [--credit-limit] [--interest-rate] [--original-amount] [--monthly-payment] [--match-pattern] [--vehicle-make] [--vehicle-model] [--vehicle-year] [--vin] [--vehicle-trim] [--mileage] [--zip] [--condition] [--address] [--loan ID] [--as-of YYYY-MM-DD]` | Add one. `K` is `bank`, `credit_card`, `investment`, `loan`, `vehicle`, `property`, `other_asset` or `other_liability`; each kind takes exactly the fields its dashboard form has. A vehicle's VIN is decoded and it (or a property with an address) gets its first estimate, as on the dashboard (see [Car and property values](#car-and-property-values)); `--loan` links the manual loan it's financed by (its equity). |
-| `manual edit ID [field flags] [--clear FIELD] [--use-estimate]` | Change fields. A new `--balance` (or `--as-of`) is a new entered balance, true on `--as-of` (default today); for a vehicle / property it's "Your value", which wins over the estimate until `--use-estimate`. |
+| `manual add --kind K [--name] [--institution] [--subtype] [--balance] [--credit-limit] [--interest-rate] [--original-amount] [--monthly-payment] [--match-pattern] [--vehicle-make] [--vehicle-model] [--vehicle-year] [--vin] [--vehicle-trim] [--mileage] [--zip] [--condition] [--address] [--loan ID] [--on-card CARD_ID] [--as-of YYYY-MM-DD]` | Add one. `K` is `bank`, `credit_card`, `investment`, `loan`, `vehicle`, `property`, `other_asset` or `other_liability`; each kind takes exactly the fields its dashboard form has. A vehicle's VIN is decoded and it (or a property with an address) gets its first estimate, as on the dashboard (see [Car and property values](#car-and-property-values)); `--loan` links the manual loan it's financed by (its equity); `--on-card` (a loan) the manual credit card it's billed through (see [A loan held on a credit card](#a-loan-held-on-a-credit-card)). |
+| `manual edit ID [field flags] [--on-card CARD_ID\|none] [--clear FIELD] [--use-estimate]` | Change fields. A new `--balance` (or `--as-of`) is a new entered balance, true on `--as-of` (default today); for a vehicle / property it's "Your value", which wins over the estimate until `--use-estimate`. `--on-card none` unlinks a loan from its card. |
 | `manual archive ID` | Hide it from every total and list (the row and its history are kept). |
 | `match-payments [--dry-run] [--json]` (alias `loan-match`) | For every active loan **and credit card** with a match pattern, apply each new posted bank payment that matches it (`source=auto`) and print what was (or would be) applied, what was skipped and why, and which stored payments the account policy keeps but does not count (`not_counted`, a state line — never a take-back). Never a payment that pairs with a connected card's own payment line; card payments wait until they're 5 days old. Run it after `finance sync`. |
 | `match-payments --suggest [--json]` | For each manual credit card without a pattern: the posted bank payments since its balance date that mention it (its name, its card company or the issuer's other names, e.g. CITI / CBNA), look like a card payment and pay no connected card, each with the pattern to use. Suggestions only: nothing is saved (the daily run posts them). |
@@ -191,7 +191,7 @@ type: on a credit card, a purchase is positive and a card payment is negative. I
 | `asset_images` | v9, the car / property pictures, PK `key` (`vehicle:<year>\|<make>\|<model>`, shared by every account with that car; `property:<address>`): `kind`, `status` (`ready` / `none`: nothing usable, tried again after 30 days / `error`: tried again the next day), `source` (`commons` / `redfin` / `osm`), `file` (in `data/images/`), `cutout` (background removed), `width`, `height`, `credit` / `credit_url` / `artist` / `license` (shown under it), `lat` / `lng` / `pin_x` / `pin_y` (a map: the home and where it is on the tile), `note`, `fetched_at`. |
 | `manual_balance_history` | `(manual_account_id, date, balance)`, PK both: the entered balance on its `balance_as_of`, plus a loan's balance after each applied payment. Net worth history reads these. |
 | `loan_payments` | A bank transaction applied to a manual loan or credit card, PK `transaction_id` (one account, once): `loan_id` (the manual account), `amount`, `interest`, `principal` (a card payment is all principal), `applied_at`, `source` (`auto` / `ai` / `user`). |
-| `settings` | Dashboard preferences every device shares, PK `key`, `value` (JSON), `updated_at`. `chart_excluded_categories`: the categories hidden from the Overview's "Where it went" chart. `networth_excluded`: the accounts Custom net worth leaves out. `excluded_accounts`: the account policy, the accounts every read leaves out (spending, budgets, cash flow, transactions, holdings, net worth); separate from Custom's selection. |
+| `settings` | Dashboard preferences every device shares, PK `key`, `value` (JSON), `updated_at`. `chart_excluded_categories`: the categories hidden from the Overview's "Where it went" chart. `networth_excluded`: the accounts Custom net worth leaves out. `excluded_accounts`: the account policy, the accounts every read leaves out (spending, budgets, cash flow, transactions, holdings, net worth); separate from Custom's selection. `loan_on_card`: the loans held on a credit card, `{"<loan id>": <card id>}` (see [A loan held on a credit card](#a-loan-held-on-a-credit-card)). |
 | `holding_snapshots` | `(date, account_id, security_id, ticker, quantity, price, value)`, PK `(account_id, security_id, date)`: one row per security per day, written after a sync whose holdings call succeeded. The portfolio chart comes only from these (never back-filled). |
 | `institutions` | Bank logo cache, PK `institution_id`: `name`, `logo_png` (the checked image bytes: PNG, or the site's JPEG/GIF/WebP/ICO), `logo_source` (`plaid` / `site` / `none`), `primary_color`, `url`, `fetched_at`. |
 | `security_logos` | Holding logo cache, PK `ticker`: `png` (NULL on a miss), `source` (`fmp` / `none`), `fetched_at`. A miss is retried after 30 days. |
@@ -416,6 +416,39 @@ uv run finance match-payments --dry-run      # what would be applied (loan-match
 uv run finance match-payments --suggest      # card-payment lines for cards without a pattern
 uv run finance loan-apply <txn_id> 1 --source ai   # a payment the pattern misses
 uv run finance loan-unapply <txn_id>
+```
+
+### A loan held on a credit card
+
+Some card issuers turn a purchase into an instalment plan (say 6 × 0%) and count the whole unbilled rest in the card's
+balance: it uses up the card's limit. Enter the card's balance as the bank shows it (instalments included), add the plan
+as a manual loan (its balance is what's left on it), and set the loan's **Paid through card** (the loan's edit form, or
+`finance manual edit <loan id> --on-card <card id>`). The loan's remaining balance is then part of the card's:
+
+- **Counted once, in the card.** Net worth (All and Custom), its history, the month change, the Accounts groups, Loans &
+  debt's total, `finance networth`, `finance loans`, `finance manual list` and the agent tools count the card in full
+  and the loan's balance not at all. The Loans group (and the loan's group on Loans & debt) says how much of it is
+  inside a card; the card's row says "Includes $X in instalments"; its use of its limit stays balance ÷ limit, as the
+  bank shows it.
+- **The loan stays a loan.** It keeps its own balance, progress, payoff and next payment, and its row says "Inside
+  <card> · counted there". In Custom, leaving the loan out changes nothing; leaving its card out leaves the instalments
+  out with it.
+- **Payments.** Each month the bank bills one instalment as a card transaction. The loan's **Match payments from**
+  applies it to the loan (`finance match-payments`), which lowers the loan; the card's balance isn't touched by it (it
+  already holds that instalment). A loan payment never changes spending.
+- **When it applies.** Only while the loan is an active manual loan and the card an active manual credit card, neither
+  excluded by the account policy, both in one currency. Otherwise the loan counts on its own again and its row says
+  why. Archiving either account drops the link.
+- **History.** The links as they are now apply to every day of the net worth history (as Custom applies today's
+  selection), so the line doesn't jump when you set one; the day the card's balance was raised to include the plan is
+  when its own history changes.
+- Stored in the `loan_on_card` setting, `{"<loan id>": <card id>}` (no schema change). A value that isn't a JSON object
+  reads as no links; an entry that isn't an id and a positive whole number is skipped.
+
+```sh
+uv run finance manual add --kind loan --name "Tyre plan" --institution "Example Bank" --subtype bnpl --interest-rate 0 \
+    --original-amount 1800 --balance 1200 --monthly-payment 300 --match-pattern "TYRE PLAN" --on-card 3
+uv run finance manual edit 8 --on-card none   # counted on its own again
 ```
 
 ## Car and property values
@@ -865,7 +898,7 @@ All behind the same Host/Origin/identity gate as the page. GETs take `?month=YYY
 | `POST /api/categories/update` | `{name, rename?, icon?, hidden?, group?}`: only what is given changes, in one transaction (built-ins: icon or hide only; Income / Transfers: icon only) → the category |
 | `POST /api/categories/delete` | `{name, move_to}`: reassign every referencing store (transactions, rules, splits, rollovers and the rest) to a visible spending category, then delete it → the destination plus `moved: {store: rows}`; missing / unknown / self / income / hidden destinations are 400 |
 | `POST /api/budgets/cap` | `{category, monthly_cap}`: a spending category, 0–100000, or `null` to clear |
-| `POST /api/manual`, `POST /api/manual/<id>`, `POST /api/manual/<id>/archive` | create (`{kind, ...fields}`), edit (the fields to change; `null` clears an optional one), archive. Errors are 400/404 with `{error, field}`. A vehicle / property's create / edit also returns `decoded`, `decode_problem` and `estimate_result` (`{ok, message, called, reason, value, applied, blocked_until}`); its picture is then fetched in the background when due |
+| `POST /api/manual`, `POST /api/manual/<id>`, `POST /api/manual/<id>/archive` | create (`{kind, ...fields}`), edit (the fields to change; `null` clears an optional one), archive. A loan also takes `on_card` (a manual credit card's id, or `null` to unlink; field `on_card` in an error); each loan in `/api/manual` carries `on_card` (`{id, name, counted, reason, label}` or `null`), each card `instalments` and `instalment_loans`. Errors are 400/404 with `{error, field}`. A vehicle / property's create / edit also returns `decoded`, `decode_problem` and `estimate_result` (`{ok, message, called, reason, value, applied, blocked_until}`); its picture is then fetched in the background when due |
 | `POST /api/manual/<id>/refresh`, `POST /api/manual/<id>/use-estimate` | "Refresh estimate" (one guarded call, at most one per account per day; the result in `estimate_result`) and "Use estimate again". Each manual vehicle / property in `/api/accounts` and `/api/manual` carries `valuation` (`source`, the latest `estimate` with its date and basis, `last_error`, `can_refresh` / `refresh_note`, `mileage_nudge`, the form `note`), and `/api/accounts` has `valuation` for Carfax and Redfin (`enabled`, this month's `calls` / `cap`, `blocked_until`, the privacy / off notes) |
 | `GET /api/manual/<id>/detail` | The car / property page: `value` (amount, basis line, change since the last check), `table` (Carfax's three figures / Redfin's estimate and last sold, `empty`: "not checked yet" / "no estimate"), `sell`, `loan` (the linked loan with `equity`), `history`, `photo` (`status` ready / pending / none, `kind` cutout / photo / map / silhouette / outline, `url`, `credit`, `pin`), `notes`, `details`; a vehicle's `specs` / `safety` / `vin_masked` / `records`, a property's `facts`. A pending picture starts its background fetch |
 | `GET /api/images/<file>` | A cached picture from `data/images/` (16 hex characters `.png` / `.jpg`, nothing else), `Cache-Control: private, max-age=86400`; 404 when there's none |
