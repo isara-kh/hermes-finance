@@ -156,7 +156,8 @@ ACCOUNT_LAYOUT = r"""(() => {
     if(row.dataset.account?.startsWith('manual:') && !meta?.querySelector('.chip2')) bad('manual chip missing',row);
   }
   if(rows.filter(e=>e.querySelector('.meta2')?.textContent.includes('No balance')).length!==2) bad('both zero-balance fixture cards must be present');
-  if(rows.filter(e=>e.dataset.account?.startsWith('manual:')).length!==7) bad('manual fixture account missing or duplicated');
+  // 9: the features fixture's seven, plus its loan held on a card and that card (gate_dbs.add_loan_on_card)
+  if(rows.filter(e=>e.dataset.account?.startsWith('manual:')).length!==9) bad('manual fixture account missing or duplicated');
   const manualIds=[...document.querySelectorAll('#page [data-edit],#page [data-loan],#page [data-asset]')]
     .map(e=>e.dataset.edit || e.dataset.loan || e.dataset.asset);
   if(new Set(manualIds).size!==manualIds.length) bad('manual item appears twice anywhere on the page');

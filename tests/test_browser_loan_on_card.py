@@ -29,11 +29,13 @@ def money(text: str) -> float:
 PAGE = r"""(() => {
   const T = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : null);
   const row = (id) => document.querySelector(`#page .li.r2[data-account="manual:${id}"]`);
-  const line = (id) => T(row(id) && row(id).querySelector('.ocl'));
+  const line = (id) => T(row(id) && row(id).querySelector('.meta2'));
   return {
     big: T(document.querySelector('#page .card .big')),
     side: T(document.querySelector('#side .bank .row .link[href="#/accounts"] .v')),
     loanLine: line(%(loan)d), cardLine: line(%(card)d), bankLine: line(%(bank)d),
+    nameTop: [%(loan)d, %(card)d].map((id) => Math.round(row(id).querySelector('.nm').getBoundingClientRect().top
+      - row(id).querySelector('.amt').getBoundingClientRect().top)),
     note: T(document.querySelector('#page .acctgrp .ocn')),
   };
 })()"""
@@ -97,8 +99,11 @@ def test_a_loan_on_a_card_counts_once_and_its_editor_links_it(tmp_path):
             p = b.js(PAGE % ids)
             assert money(p["big"]) == 2000.0                        # 5,000 - 3,000: the plan's 1,200 is in the card
             assert money(p["side"]) == 2000.0                       # "Added by you" adds each account once
-            assert p["loanLine"] == "Inside Example Card · counted there"
-            assert p["cardLine"] == "Includes $1,200 in instalments" and p["bankLine"] is None
+            # line two (the rows stay two lines: docs/ui-invariants.md), its figure first
+            assert p["loanLine"] == "Manual33% paid off · inside Example Card · counted there"
+            assert p["cardLine"] == "Manual30% of $10,000 · $1,200 in instalments · updated today"
+            assert "instalments" not in p["bankLine"] and "counted there" not in p["bankLine"]
+            assert all(abs(d) <= 5 for d in p["nameTop"])   # the amount stays on line one (density: two lines a row)
             assert p["note"] == "$1,200 (Tyre plan) is in your card balance, so it counts there."
             b.js("document.querySelector('#page .nwseg button[data-nw=custom]').click()")
             assert b.until("document.getElementById('sheet').classList.contains('nwsheet')")

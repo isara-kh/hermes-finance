@@ -2,7 +2,8 @@
  * so it counts once, in the card. Loaded before app.js; app.js calls the function below with its helpers
  * (window.HF_EXT) before the first page is drawn. It counts such a loan as nothing on its own where the page adds
  * balances up itself (HOOKS.counted: the sidebar's "Added by you" total, the Custom sheet's preview and rows), says
- * where its money is counted (HOOKS.manualNote on the Accounts row, the Custom sheet, All debts and the loan panel;
+ * where its money is counted (HOOKS.manualNote: the Accounts row's line two and its details, the Custom sheet, All
+ * debts and the loan panel;
  * HOOKS.groupNote under the Loans group on Accounts and on Loans & debt), and adds "Paid through card" to the loan form
  * (FORMS.loan: saved as on_card with the rest of the form). Every string from the server goes in as text (h()). */
 (window.HF_EXT = window.HF_EXT || []).push((X) => {
@@ -13,18 +14,19 @@
 
   HOOKS.counted = (m) => (held(m) ? 0 : m.balance);
 
-  HOOKS.manualNote = (m, where) => {
+  HOOKS.manualNote = (m, where, rest) => {
     const oc = m.on_card;
-    if (where === 'row') {
-      if (oc) {
-        return h('span', {class: 'ocl', dataset: {onCard: String(oc.id)}, title: oc.label},
-          h('span', {class: 'mt'}, oc.counted ? `Inside ${cardName(oc)} · counted there` : `Paid through ${cardName(oc)} · counted on its own`));
-      }
-      if (m.instalments) {
-        return h('span', {class: 'ocl', dataset: {instalments: String(m.instalments)}},
-          h('span', {class: 'fx'}, `Includes ${moneyIn(m.currency, m.instalments, true)} `), h('span', {class: 'mt'}, 'in instalments'));
-      }
-      return null;
+    // The Accounts row keeps its two lines: line two's words (after its whole figure, a loan's % paid off or a card's
+    // use of its limit) say it, and the details panel says it in full.
+    if (where === 'rest') {
+      if (oc) return oc.counted ? `inside ${cardName(oc)} · counted there` : `paid through ${cardName(oc)} · counted on its own`;
+      return m.instalments ? `${moneyIn(m.currency, m.instalments, true)} in instalments${rest ? ` · ${rest}` : ''}` : null;
+    }
+    if (where === 'fact') {
+      if (oc) return ['Paid through card', oc.counted ? `${cardName(oc)} · counted in the card` : `${cardName(oc)} · counted on its own (${oc.reason})`];
+      if (!m.instalments) return null;
+      const names = (m.instalment_loans || []).map((l) => acctName(l.name)).filter(Boolean);
+      return ['Instalments', `${money2(m.instalments)} included${names.length ? ` (${names.join(', ')})` : ''}`];
     }
     if (!oc) return null;
     if (where === 'sheet') return oc.counted ? `in ${cardName(oc)}` : null;

@@ -1,8 +1,3 @@
-/* A loan held on a credit card (oncard.js): the Accounts row's third line, under the details line (and a card's bar):
-   "Inside <card> · counted there" on the loan, "Includes $X in instalments" on the card. Like line two, its figure is
-   never shortened; only the words after it may end in an ellipsis. */
-.li.r2 .grow > .ocl { grid-column: 2 / 4; grid-row: 4; display: flex; align-items: center; min-width: 0; overflow: visible;
-  white-space: nowrap; color: var(--dim); font-size: 13.5px; line-height: 18px; }
-.li.r2 .ocl > .fx { flex: none; white-space: pre; }
-.li.r2 .ocl > .mt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A loan held on a credit card (oncard.js). The Accounts rows say it on their line two (app.css's own rules); this is
+   the Loans & debt loan group's note under its bar. */
 .dg .meta.ocm { margin-top: 10px; }

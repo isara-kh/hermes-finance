@@ -485,10 +485,10 @@ DOM = {
     }),
     snw: T(document.getElementById('snw')), sas: T(document.getElementById('sas')), sli: T(document.getElementById('sli')),
     nwn: T(document.getElementById('nwn')),
-    // a loan held on a credit card (oncard.js): each row's third line, and the note under the Loans card; the sidebar's
-    // "Added by you" figure
-    oncard: [...document.querySelectorAll('#page .li.r2 .ocl')].map((l) => ({account: l.closest('.li').dataset.account,
-      text: T(l), card: l.dataset.onCard || null, instalments: l.dataset.instalments || null})),
+    // a loan held on a credit card (oncard.js): each manual row's line two, and the note under the Loans card; the
+    // sidebar's "Added by you" figure
+    lines: Object.fromEntries([...document.querySelectorAll('#page .li.r2[data-account^="manual:"]')]
+      .map((r) => [r.dataset.account, T(r.querySelector('.meta2'))])),
     oncard_notes: [...document.querySelectorAll('#page .acctgrp .ocn')].map((n) => ({text: T(n), total: n.dataset.onCards})),
     side_manual: T(document.querySelector('#side .bank .row .link[href="#/accounts"] .v')),
     pcts: pcts(), charts: charts()};
@@ -1981,14 +1981,19 @@ def check_on_card(A: Audit, acc: dict, debt: dict, dom: dict, db: Path | None, c
              sorted((i, live[i]["on_card"]["id"]) for i in held))
     # the pages
     acc_d = dom.get("accounts") or {}
-    rows = {x["account"]: x for x in acc_d.get("oncard") or []}
-    A.eq("Accounts page: a loan held on a card says where it's counted (its row's third line)",
-         sorted((k, v["text"]) for k, v in rows.items() if v["card"]),
-         sorted((f"manual:{i}", f"Inside {live[live[i]['on_card']['id']]['name']} · counted there") for i in held))
-    A.eq("Accounts page: a card holding loans says how much of its balance they are",
-         sorted((k, money(v["text"])) for k, v in rows.items() if v["instalments"]),
-         sorted((f"manual:{c['id']}", c["instalments"]) for c in live.values() if c["kind"] == "credit_card"
-                and c.get("instalments")))
+    lines = acc_d.get("lines") or {}
+    A.eq("Accounts page: a loan held on a card says where it's counted (its row's line two)",
+         sorted(k for k, v in lines.items() if v and "counted there" in v),
+         sorted(f"manual:{i}" for i in held))
+    for i in held:
+        A.ok(f"Accounts page: {live[i]['name']}'s line two names its card",
+             f"inside {live[live[i]['on_card']['id']]['name']} · counted there" in (lines.get(f"manual:{i}") or ""),
+             got=lines.get(f"manual:{i}"), want=f"inside {live[live[i]['on_card']['id']]['name']} · counted there")
+    cards = [c for c in live.values() if c["kind"] == "credit_card" and c.get("instalments")]
+    A.eq("Accounts page: a card holding loans says how much of its balance they are (its line two)",
+         sorted((f"manual:{c['id']}", (monies((lines.get(f"manual:{c['id']}") or "").split(" in instalments")[0]) or [None])[-1]
+                 if " in instalments" in (lines.get(f"manual:{c['id']}") or "") else None) for c in cards),
+         sorted((f"manual:{c['id']}", c["instalments"]) for c in cards))
     A.eq("Accounts page: the Loans card's note = the balance held on cards",
          [money(n["text"]) for n in acc_d.get("oncard_notes") or []], [total] if held else [])
     if live:   # (the sidebar's "Added by you" row is there only with a manual account)

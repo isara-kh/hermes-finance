@@ -730,7 +730,8 @@
     closeTx: () => {},      // (txmeta.js): a page change closes the transaction sheet too
     txLoaded: () => {},
     // (oncard.js: a loan held on a credit card) the balance a manual account adds to the totals (a loan inside its card's
-    // balance: 0); its note where it's shown (where: row | sheet | debt | panel); a group's note (accounts | debt)
+    // balance: 0); its note where it's shown (where: rest, line two's words | fact, a details row | sheet | debt | panel);
+    // a group's note (accounts | debt)
     counted: (m) => m.balance, manualNote: () => null, groupNote: () => null};
 
   // Explanations stay out of the main reading path. Short help supports hover/focus/tap;
@@ -4073,6 +4074,9 @@
         : m.valuation ? `${m.valuation.source === 'estimate' ? 'Estimated value' : 'Your value'} · updated ${daysAgo(m.as_of)}`
           : m.kind === 'loan' ? `${m.paid_off ? 'Paid off · ' : fact ? '' : `${m.subtype_label || 'Loan'} · `}updated ${daysAgo(m.as_of)}`
             : sub;
+    // a hook may say more on line two's shortenable words (oncard.js: where a loan held on a card counts) and add
+    // facts to the disclosure; guarded: the unit test runs manualLine alone under node, with a HOOKS of only acctRow
+    const hook = (where, ...args) => (HOOKS.manualNote ? HOOKS.manualNote(m, where, ...args) : null);
     const page = m.kind === 'vehicle' || m.kind === 'property';
     // The name is the control; the name inside it is what shortens. On a phone the control's 44px hit box (tap.css
     // ::after) reaches past its 24px line, so the control itself can't be the overflow:hidden box: that cut the hit box
@@ -4096,15 +4100,15 @@
           m.original_amount ? ['Original amount', money2(m.original_amount)] : null,
           m.monthly_payment ? ['Monthly payment', money2(m.monthly_payment)] : null,
           m.next_payment ? ['Next payment', fmtDate(m.next_payment, true)] : null,
-          m.payoff && m.payoff.payoff_month ? ['Estimated payoff', fmtDate(m.payoff.payoff_month, true)] : null
+          m.payoff && m.payoff.payoff_month ? ['Estimated payoff', fmtDate(m.payoff.payoff_month, true)] : null,
+          hook('fact')
         ].filter(Boolean).map(([label, v]) => h('div', {}, h('dt', {}, label), h('dd', {}, v)))),
         note ? h('p', {}, note) : null,
         m.stale ? h('p', {}, `Balance is from ${fmtDate(m.balance_as_of, true)}. Update it any time.`) : null,
         h('p', {}, accountCounted(id)), accountTrend(m.spark, m.liability)
       ], {key: 'manual-account', long: true})),
-      accountMeta(id, [fact], rest, h('span', {class: 'chip2'}, 'Manual')),
-      // the guard: the unit test runs manualLine alone under node, with a HOOKS that has only acctRow
-      credit && !!m.balance && ratio != null ? accountBar(ratio) : null, HOOKS.manualNote ? HOOKS.manualNote(m, 'row') : null),
+      accountMeta(id, [fact], hook('rest', rest) || rest, h('span', {class: 'chip2'}, 'Manual')),
+      credit && !!m.balance && ratio != null ? accountBar(ratio) : null),
     h('span', {class: 'rt'}, h('span', {class: `amt v${m.liability && m.signed < 0 ? ' bad' : ''}`,
       title: m.approx ? 'Approximate: purchases since the balance you set are not seen' : null},
     `${m.approx ? '≈ ' : ''}${money2(m.signed)}`)));
