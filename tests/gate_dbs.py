@@ -461,6 +461,30 @@ def add_loan_on_card(conn, today: date) -> None:
                          "original_amount": 1800.0, "balance": 900.0, "monthly_payment": 300.0, "on_card": card["id"]}, today)
 
 
+def held_on_card(conn) -> set[int]:
+    """The manual loans counted in their credit card's balance, from the tables alone (not oncard.py): the
+    `loan_on_card` setting's links ({"<loan id>": <card id>}) whose loan is an active manual loan and card an active
+    manual credit card, in one currency, neither in the account policy. For tests that add net worth up again."""
+    def setting(key, default):
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        try:
+            return json.loads(row[0]) if row else default
+        except ValueError:
+            return default
+    links, policy = setting("loan_on_card", {}), setting("excluded_accounts", [])
+    policy = set(policy) if isinstance(policy, list) else set()
+    display = str(setting("region.currency", "USD") or "USD").upper()   # an account with no currency is in this one
+    rows = {r[0]: (*r[:3], (r[3] or display).upper())
+            for r in conn.execute("SELECT id, kind, archived_at, currency FROM manual_accounts")}
+    out = set()
+    for k, v in (links.items() if isinstance(links, dict) else ()):
+        loan, card = rows.get(int(k)) if str(k).isdigit() else None, rows.get(v) if type(v) is int else None
+        if (loan and card and loan[1] == "loan" and card[1] == "credit_card" and not loan[2] and not card[2]
+                and loan[3] == card[3] and f"manual:{loan[0]}" not in policy and f"manual:{card[0]}" not in policy):
+            out.add(loan[0])
+    return out
+
+
 def add_transit(conn, today: date) -> None:
     """TASK-22f: a card payment in transit (MOCK-022's screen 5): Nova Checking paid the Chase card ••3591 $212.34
     yesterday and the card hasn't posted it, so net worth, the Loans & debt tile and Accounts count it once, with its

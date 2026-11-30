@@ -75,11 +75,12 @@ def manual_ids(conn) -> dict[str, str]:
 
 def accounts_by_sql(conn) -> list[tuple[str, str, float, bool]]:
     """(id, group-ish kind, balance, is_asset) of every account net worth counts: connected Plaid accounts of the four
-    types, live manual accounts."""
+    types, live manual accounts (a loan held on a credit card at 0: it is in the card's balance)."""
     out = [(r[0], r[1], r[2] or 0.0, r[1] in ASSET_TYPES) for r in conn.execute(
         "SELECT a.account_id, a.type, a.current_balance FROM accounts a JOIN items i ON i.item_id = a.item_id "
         "WHERE i.removed_at IS NULL AND a.type IN ('depository', 'investment', 'credit', 'loan')")]
-    out += [(f"manual:{r[0]}", r[1], r[2], r[1] in ASSET_KINDS) for r in conn.execute(
+    held = gate_dbs.held_on_card(conn)
+    out += [(f"manual:{r[0]}", r[1], 0.0 if r[0] in held else r[2], r[1] in ASSET_KINDS) for r in conn.execute(
         "SELECT id, kind, balance FROM manual_accounts WHERE archived_at IS NULL")]
     row = conn.execute("SELECT status, equity FROM alpaca_snapshots WHERE counted = 1 ORDER BY date DESC LIMIT 1").fetchone()
     if row and row[0] == "ACTIVE":  # TASK-19: the Alpaca live account, while ACTIVE
@@ -101,8 +102,10 @@ def custom3(nw) -> dict:
 def point(conn, day: str, excluded, custom: bool = True) -> tuple[float, float]:
     """(assets, debts) on `day`: each Plaid account's latest real snapshot on or before it, each manual account's latest
     balance row on or before it. Custom: without the accounts `excluded` and without any archived manual account; All:
-    an archived one until the local day it was archived."""
+    an archived one until the local day it was archived. A loan held on a credit card never counts (today's links apply
+    to every day)."""
     skip = set(excluded)
+    held = gate_dbs.held_on_card(conn)
     a = d = 0.0
     for r in conn.execute(
             """SELECT s.account_id, a.type, s.current FROM balance_snapshots s
@@ -119,7 +122,7 @@ def point(conn, day: str, excluded, custom: bool = True) -> tuple[float, float]:
     for m in conn.execute("SELECT id, kind, archived_at FROM manual_accounts").fetchall():
         if m["archived_at"] and (custom or day >= insights.local_day(m["archived_at"])):
             continue
-        if custom and f"manual:{m['id']}" in skip:
+        if (custom and f"manual:{m['id']}" in skip) or m["id"] in held:
             continue
         row = conn.execute("SELECT balance FROM manual_balance_history WHERE manual_account_id = ? AND date <= ? "
                            "ORDER BY date DESC LIMIT 1", (m["id"], day)).fetchone()
@@ -151,7 +154,8 @@ def check(conn, excluded=None) -> dict:
     for g in nw["breakdown"]:
         mine = [a for a in insights.networth_accounts(conn) if a["group"] == g["key"]]
         assert g["custom"]["count"] == sum(a["id"] not in set(sel) for a in mine)
-        assert g["custom"]["total"] == round(sum(a["balance"] for a in mine if a["id"] not in set(sel)), 2)
+        held = {f"manual:{i}" for i in gate_dbs.held_on_card(conn)}   # a loan held on a card: in the card's total
+        assert g["custom"]["total"] == round(sum(a["balance"] for a in mine if a["id"] not in set(sel) | held), 2)
         assert g["custom"]["signed"] == (g["custom"]["total"] if g["asset"] else round(-g["custom"]["total"], 2))
         assert g["count"] == len(mine)
     assert round(sum(g["custom"]["signed"] for g in nw["breakdown"]), 2) == nw["custom"]["net"]
