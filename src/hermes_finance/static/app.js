@@ -4103,7 +4103,8 @@
         h('p', {}, accountCounted(id)), accountTrend(m.spark, m.liability)
       ], {key: 'manual-account', long: true})),
       accountMeta(id, [fact], rest, h('span', {class: 'chip2'}, 'Manual')),
-      credit && !!m.balance && ratio != null ? accountBar(ratio) : null, HOOKS.manualNote(m, 'row')),
+      // the guard: the unit test runs manualLine alone under node, with a HOOKS that has only acctRow
+      credit && !!m.balance && ratio != null ? accountBar(ratio) : null, HOOKS.manualNote ? HOOKS.manualNote(m, 'row') : null),
     h('span', {class: 'rt'}, h('span', {class: `amt v${m.liability && m.signed < 0 ? ' bad' : ''}`,
       title: m.approx ? 'Approximate: purchases since the balance you set are not seen' : null},
     `${m.approx ? '≈ ' : ''}${money2(m.signed)}`)));
