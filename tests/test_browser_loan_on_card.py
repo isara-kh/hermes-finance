@@ -101,7 +101,7 @@ def test_a_loan_on_a_card_counts_once_and_its_editor_links_it(tmp_path):
             assert money(p["side"]) == 2000.0                       # "Added by you" adds each account once
             # line two (the rows stay two lines: docs/ui-invariants.md), its figure first
             assert p["loanLine"] == "Manual33% paid off · inside Example Card · counted there"
-            assert p["cardLine"] == "Manual30% of $10,000 · $1,200 in instalments · updated today"
+            assert p["cardLine"] == "Manual30% of $10,000 · includes Tyre plan · updated today"
             assert "instalments" not in p["bankLine"] and "counted there" not in p["bankLine"]
             assert all(abs(d) <= 5 for d in p["nameTop"])   # the amount stays on line one (density: two lines a row)
             assert p["note"] == "$1,200 (Tyre plan) is in your card balance, so it counts there."

@@ -17,10 +17,14 @@
   HOOKS.manualNote = (m, where, rest) => {
     const oc = m.on_card;
     // The Accounts row keeps its two lines: line two's words (after its whole figure, a loan's % paid off or a card's
-    // use of its limit) say it, and the details panel says it in full.
+    // use of its limit; words that may end in an ellipsis, so never a sum of money) say it, and the details panel says
+    // it in full, with the amount.
     if (where === 'rest') {
       if (oc) return oc.counted ? `inside ${cardName(oc)} · counted there` : `paid through ${cardName(oc)} · counted on its own`;
-      return m.instalments ? `${moneyIn(m.currency, m.instalments, true)} in instalments${rest ? ` · ${rest}` : ''}` : null;
+      if (!m.instalments) return null;
+      const plans = m.instalment_loans || [];
+      const what = plans.length === 1 ? acctName(plans[0].name) : plural(plans.length, 'instalment plan');
+      return `includes ${what}${rest ? ` · ${rest}` : ''}`;
     }
     if (where === 'fact') {
       if (oc) return ['Paid through card', oc.counted ? `${cardName(oc)} · counted in the card` : `${cardName(oc)} · counted on its own (${oc.reason})`];

@@ -1990,10 +1990,14 @@ def check_on_card(A: Audit, acc: dict, debt: dict, dom: dict, db: Path | None, c
              f"inside {live[live[i]['on_card']['id']]['name']} · counted there" in (lines.get(f"manual:{i}") or ""),
              got=lines.get(f"manual:{i}"), want=f"inside {live[live[i]['on_card']['id']]['name']} · counted there")
     cards = [c for c in live.values() if c["kind"] == "credit_card" and c.get("instalments")]
-    A.eq("Accounts page: a card holding loans says how much of its balance they are (its line two)",
-         sorted((f"manual:{c['id']}", (monies((lines.get(f"manual:{c['id']}") or "").split(" in instalments")[0]) or [None])[-1]
-                 if " in instalments" in (lines.get(f"manual:{c['id']}") or "") else None) for c in cards),
-         sorted((f"manual:{c['id']}", c["instalments"]) for c in cards))
+    plans = lambda c: [live[i]["name"] for i in sorted(held) if live[i]["on_card"]["id"] == c["id"]]  # noqa: E731
+    A.eq("Accounts page: a card holding loans names them on its line two (the amount: its details, the Loans note)",
+         sorted((k, v.split("includes ", 1)[1].split(" · ", 1)[0]) for k, v in lines.items() if v and "includes " in v),
+         sorted((f"manual:{c['id']}", plans(c)[0] if len(plans(c)) == 1 else f"{len(plans(c))} instalment plans")
+                for c in cards))
+    A.eq("Accounts API: a card's instalment_loans are the loans it holds", sorted(
+        (c["id"], sorted(x["id"] for x in c.get("instalment_loans") or [])) for c in cards),
+        sorted((c["id"], sorted(i for i in held if live[i]["on_card"]["id"] == c["id"])) for c in cards))
     A.eq("Accounts page: the Loans card's note = the balance held on cards",
          [money(n["text"]) for n in acc_d.get("oncard_notes") or []], [total] if held else [])
     if live:   # (the sidebar's "Added by you" row is there only with a manual account)
