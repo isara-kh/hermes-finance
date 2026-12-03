@@ -218,10 +218,12 @@ def test_finance_sync_cli_says_it_once(banks, offline, monkeypatch, capsys):
 def test_cli_mixed_and_nothing_synced(conn, fake, capsys, cli_client):
     add_item(conn)
     add_item(conn, "item_b", "ins_2", name="Harbor", token=TOKEN_B)
+    fake.on("/item/get", lambda b: {"item": {"institution_id": "ins_1" if b["access_token"] == TOKEN_A else "ins_2",
+                                             "products": ["transactions"]}})
     fake.on("/transactions/sync", lambda b: err("ITEM_LOGIN_REQUIRED") if b["access_token"] == TOKEN_A
             else page(added=[txn("tb1", 5)], next_cursor="cb"))
     code, out, _ = run_cli(["sync"], capsys)
-    assert code == 0 and out.splitlines()[-3:] == ["synced 1/2 item(s)", "what changed: 1 new transaction",
+    assert code == 1 and out.splitlines()[-3:] == ["synced 1/2 item(s)", "what changed: 1 new transaction",
                                                    "Couldn't sync Chase. Reconnect Chase on Accounts."]
     fake.on("/transactions/sync", err("ITEM_LOGIN_REQUIRED"))
     code, out, _ = run_cli(["sync"], capsys)

@@ -2,9 +2,10 @@
 
 Hermes mode (catalog rule 11): under the Hermes plugin (it calls use_hermes_credentials() with Hermes's get_secret) and
 in its report jobs (their entry script sets HERMES_FINANCE_CREDENTIAL_SOURCE=hermes), the keys come from Hermes only:
-the provider, else the environment Hermes runs the job with. Then no key file is opened or even looked at (the env
-file, the secrets file, Alpaca's key file), and nothing falls back to them. Without either, the app reads its files
-as before."""
+the provider, else the environment Hermes runs the job with. Then no key file is opened for a key (the env file,
+Alpaca's key file, or the secrets file's Plaid and AI lines), and nothing falls back to them. The secrets file is
+opened for one value only, the SimpleFIN access link, which has no Hermes credential name (secretstore.py). Without
+either, the app reads its files as before."""
 
 from __future__ import annotations
 
@@ -225,6 +226,12 @@ def db_path() -> Path:
 
 def token_backup_path() -> Path:
     return data_dir() / "tokens.backup.jsonl"
+
+
+def pending_token_path() -> Path:
+    """An exchanged token whose Item is not stored yet (the window before consultation of /item/get and /accounts/get):
+    a recovery record separate from tokens.backup.jsonl, which only gets the token once the Item is stored."""
+    return data_dir() / "tokens.pending.jsonl"
 
 
 # TASK-19: the Alpaca live account's read-only API keys (alpaca.py). Never read by a test: conftest points
