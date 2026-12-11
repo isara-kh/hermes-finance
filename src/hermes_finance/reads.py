@@ -478,11 +478,11 @@ def networth(conn: sqlite3.Connection, today: date, history: bool = False, custo
         for a in inst["accounts"]:
             if a["type"] in TYPE_GROUP:
                 by_group[TYPE_GROUP[a["type"]]].append(
-                    {"source": "plaid", "id": a["account_id"], "nw_id": a["account_id"],
+                    {"source": "enablebanking" if "booked_as_of" in a else "plaid", "id": a["account_id"], "nw_id": a["account_id"],
                      "counted": a["account_id"] not in left, "name": a["name"], "mask": a["mask"],
                      "institution": inst["institution_name"], "type": a["type"], "subtype": a["subtype"],
-                     "balance": a["current"], "signed": a["signed"], "limit": a["limit"], "as_of": None,
-                     "stale": False, "approx": False})
+                     "balance": a["current"], "signed": a["signed"], "limit": a["limit"], "as_of": a.get("booked_as_of"),
+                     "stale": a.get("retained_booked", False), "approx": False})
     for accts in by_group.values():
         accts.sort(key=lambda a: -(a["balance"] or 0))
     display = display_currency(conn)
@@ -551,7 +551,8 @@ def networth_custom(conn: sqlite3.Connection, today: date, changed: bool | None 
             "excluded": [a["id"] for a in nw["custom"]["excluded"]],
             "custom": {k: nw["custom"][k] for k in ("assets", "debts", "net")}, "all": {k: nw[k] for k in ("assets", "debts", "net")},
             "accounts": [{**{k: a[k] for k in ("id", "source", "name", "mask", "institution", "kind", "group", "currency")},
-                          "group_label": labels[a["group"]], "balance": _r(a["balance"]), "signed": a["signed"],
+                          "group_label": labels[a["group"]], "balance": _r(a["balance"]) if a["balance"] is not None else None, "signed": a["signed"],
+                          **({"as_of": a["booked_as_of"], "stale": a["retained_booked"]} if "booked_as_of" in a else {}),
                           "excluded": a["excluded"], "counted": a["counted"] and a["id"] not in left,
                           "counted_in": a["counted_in"]} for a in accounts]}   # a loan held on a card: the card's id
 
@@ -885,7 +886,7 @@ def networth_text(p: dict[str, Any]) -> str:
             tag = " [manual]" if a["source"] == "manual" else ""
             if mode == "all" and not a["counted"]:
                 tag += " [not counted in Custom]"
-            stale = f" (stale, as of {a['as_of']})" if a["stale"] else ""
+            stale = f" (stale, as of {a['as_of'] or 'unknown date'})" if a["stale"] else ""
             oc = a.get("on_card")
             if oc:   # a loan held on a credit card: its balance is in the card's
                 tag += (f" [inside {oc['name']}, counted in the card]" if oc["counted"]
@@ -907,10 +908,12 @@ def networth_text(p: dict[str, Any]) -> str:
     if other:
         totals: dict[str, float] = {}
         for a in other:
-            totals[a["currency"]] = totals.get(a["currency"], 0.0) + (a.get("signed") or 0.0)
+            if a.get("signed") is not None:
+                totals[a["currency"]] = totals.get(a["currency"], 0.0) + a["signed"]
         lines.append("Not counted (other currencies): " + ", ".join(
             f"{money(v, cents=True, currency=c)}" for c, v in totals.items()) + " · " + ", ".join(
             f"{account_label(a['name'], a['mask'])} {money(a.get('signed'), cents=True, currency=a['currency'])}"
+            + (f" (carried from {a.get('as_of') or 'unknown date'})" if a.get("stale") else "")
             for a in other))
     left = p["custom"]["excluded"]
     if mode == "cash_only":
@@ -940,8 +943,9 @@ def networth_custom_text(p: dict[str, Any]) -> str:
     state = {True: "Saved. ", False: "No change. ", None: ""}[p["changed"]]
     names = {a["id"]: a["name"] for a in p["accounts"]}
     rows = [["yes" if a["counted"] else "no", a["group_label"], account_label(a["name"], a["mask"]),
-             q(a["signed"]) + (f" (its {q(a['balance'])} is in {names.get(a['counted_in'], 'its card')})"
-                               if a.get("counted_in") else ""), a["id"]]
+             q(a["signed"]) + (f" (carried from {a.get('as_of') or 'unknown date'})" if a.get("stale") else "")
+             + (f" (its {q(a['balance'])} is in {names.get(a['counted_in'], 'its card')})"
+                if a.get("counted_in") else ""), a["id"]]
             for a in p["accounts"]]
     return "\n".join([f"{state}Custom net worth {q(c['net'])}: own {q(c['assets'])}, owe {q(c['debts'])} "
                       f"({n} of {len(p['accounts'])} account{'s' if len(p['accounts']) != 1 else ''} not counted; "

@@ -36,7 +36,7 @@
 ---
 
 A self-hosted personal-finance dashboard for people who already run [Hermes](#the-three-ai-modes). It pulls your
-accounts, balances and transactions from Plaid or SimpleFIN Bridge into a SQLite file on your own computer. It
+accounts, balances and transactions from Plaid, SimpleFIN Bridge or Enable Banking AIS into a SQLite file on your own computer. It
 files spending into categories and tracks budgets, recurring bills, goals, loans, investments and net worth. For what
 neither can see (a car, a home, a loan from a lender that isn't connected) you add an account by hand or import a CSV,
 OFX or QFX file.
@@ -196,7 +196,8 @@ hermes config set APCA_ENV live
 Under the plugin (its tools and its report jobs) the app takes its Plaid, AI and Alpaca keys only from Hermes. Values
 for them in `secrets.env`, the Hermes `.env` file or the Alpaca key file aren't used. The one value the app still takes
 from `secrets.env` is the SimpleFIN access link, which has no Hermes credential name
-([SimpleFIN](docs/simplefin.md)). A missing
+([SimpleFIN](docs/simplefin.md)). Enable Banking's application ID and private key also come from Hermes
+(`ENABLE_BANKING_APP_ID`, `ENABLE_BANKING_PRIVATE_KEY`; [setup](docs/enablebanking.md)). A missing
 key gives "Plaid not configured in Hermes (...)". Report jobs set up before this
 change pick it up after `hermes finance crons apply`. The standalone app is unchanged.
 
@@ -252,6 +253,10 @@ Bank and card accounts, synced through Plaid. Keys: `PLAID_CLIENT_ID`, `PLAID_SE
 paste them into first-run setup or Settings → Connections → Replace keys, or put them in the secrets file. Read
 the 10-connection rule above first. Without them the app still runs on manual accounts and imported files. Check:
 `finance doctor` shows `ok plaid`.
+
+### Integration: European bank accounts
+
+Connect personal accounts through Enable Banking AIS to sync balances and booked transactions. The CLI handles bank consent and renewal. Dashboard, scheduled jobs and Hermes tools share the imported records. [European bank setup](docs/enablebanking.md).
 
 ### Integration: SimpleFIN Bridge (banks, no Plaid slot)
 
@@ -343,6 +348,10 @@ Everything that leaves the computer, and when: [Security model](docs/security.md
 - **US banks only** in Plaid Link. Totals count only accounts in the display currency (Settings → Region); nothing is converted.
 - **SimpleFIN is read-only and balance-only for investments.** It imports balances and transactions, not holdings or
   liability detail, and the account type is a guess you confirm once. It allows 24 requests a day and 6 manual syncs.
+- **Enable Banking is read-only, personal accounts only, and set up from the command line.** Bank consent and renewal
+  run with `finance enablebanking connect`; the dashboard shows the connection but can't connect, renew or remove
+  one yet. It imports balances and booked transactions in their original currencies, not holdings or liabilities,
+  and each consent expires and must be renewed ([setup and limits](docs/enablebanking.md)).
 - **Nothing runs on a schedule by itself.** Run `finance sync` from the Hermes jobs, cron or launchd, or tap
   **Sync now**.
 - **Car and home values scrape free public pages** (Carfax through your own Chrome with remote debugging, and Redfin).

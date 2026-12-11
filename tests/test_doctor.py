@@ -27,6 +27,8 @@ SENTINELS = {
     "AI_API_KEY": "SENTINEL-ai-key-55d0",
     "APCA_API_KEY_ID": "AKSENTINEL-alpaca-id-0b1e",
     "APCA_API_SECRET_KEY": "SENTINEL-alpaca-secret-c4d8",
+    "ENABLE_BANKING_APP_ID": "SENTINEL-eb-app-3c9e",
+    "SIMPLEFIN_ACCESS_URL": "SENTINEL-sf-link-6a2d@bridge.example/x9q2k7",
 }
 
 
@@ -67,13 +69,20 @@ def everything_set(tmp: Path) -> dict:
     """Every integration set up, with sentinel keys."""
     env = base_env(tmp)
     env["FINANCE_SECRETS_FILE"] = str(tmp / "secrets.env")
-    write(tmp / "secrets.env", {k: SENTINELS[k] for k in ("PLAID_CLIENT_ID", "PLAID_SECRET", "AI_API_KEY")}
+    write(tmp / "secrets.env", {k: SENTINELS[k] for k in ("PLAID_CLIENT_ID", "PLAID_SECRET", "AI_API_KEY", "SIMPLEFIN_ACCESS_URL")}
           | {"PLAID_ENV": "production"})
+    env.pop("HERMES_SIMPLEFIN", None)   # the check sees the link and the switch both, as plaid does
     env["HERMES_ENV_FILE"] = str(tmp / "hermes.env")
     write(tmp / "hermes.env", {"CARFAX_ENABLED": "1", "REDFIN_ENABLED": "1", "PHOTOS_ENABLED": "1"})
     env["HERMES_ALPACA_KEY_FILE"] = str(tmp / "alpaca-live.env")
     write(tmp / "alpaca-live.env", {"APCA_API_KEY_ID": SENTINELS["APCA_API_KEY_ID"],
                                     "APCA_API_SECRET_KEY": SENTINELS["APCA_API_SECRET_KEY"], "APCA_ENV": "live"})
+    env["ENABLE_BANKING_APP_ID"] = SENTINELS["ENABLE_BANKING_APP_ID"]
+    env["ENABLE_BANKING_KEY_FILE"] = str(tmp / "eb-key.pem")
+    (tmp / "eb-key.pem").write_text("not a real key: doctor never reads the file\n")
+    (tmp / "eb-key.pem").chmod(0o600)
+    if not _have_jwt():   # the optional signing package isn't in this venv: switched off, which is a fine state too
+        env["HERMES_ENABLEBANKING"] = "off"
     exe = tmp / "hermes-bin"
     exe.write_text("#!/bin/sh\nexit 0\n")
     exe.chmod(0o755)
@@ -83,6 +92,11 @@ def everything_set(tmp: Path) -> dict:
         with sqlite3.connect(path) as c:
             c.execute("INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES ('mcp.enabled', 'false', '')")
     return env
+
+
+def _have_jwt() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("jwt") is not None
 
 
 def _have_mcp() -> bool:
@@ -108,8 +122,8 @@ def test_empty_environment(tmp_path):
     assert [c["name"] for c in rep["integrations"]] == NAMES
     s = by_name(rep)
     assert {n: c["status"] for n, c in s.items()} == {
-        "database": "missing", "plaid": "missing", "ai": "missing", "login": "ok", "alpaca": "missing",
-        "mcp": "ok" if _have_mcp() else "missing", "carfax": "off", "redfin": "off", "photos": "ok"}
+        "database": "missing", "plaid": "missing", "simplefin": "missing", "ai": "missing", "login": "ok", "alpaca": "missing",
+        "enablebanking": "missing", "mcp": "ok" if _have_mcp() else "missing", "carfax": "off", "redfin": "off", "photos": "ok"}
     assert rep["missing"] == [n for n in NAMES if s[n]["status"] in ("missing", "error")]
     assert s["plaid"]["missing_keys"] == ["PLAID_CLIENT_ID", "PLAID_SECRET"]
     assert s["ai"]["missing_keys"] == ["FINANCE_HERMES_BIN"]
@@ -145,15 +159,21 @@ def test_everything_set_exits_0_and_prints_no_secret(tmp_path):
     assert sorted(p.name for p in dbfile.parent.iterdir()) == listing
 
 
-@pytest.mark.parametrize("name", ["plaid", "ai", "alpaca", "database"])
+@pytest.mark.parametrize("name", ["plaid", "simplefin", "ai", "alpaca", "enablebanking", "database"])
 def test_one_integration_missing_is_the_only_one_listed(tmp_path, name):
     env = everything_set(tmp_path)
     if name == "plaid":
-        write(Path(env["FINANCE_SECRETS_FILE"]), {"AI_API_KEY": SENTINELS["AI_API_KEY"]})
+        write(Path(env["FINANCE_SECRETS_FILE"]), {k: SENTINELS[k] for k in ("AI_API_KEY", "SIMPLEFIN_ACCESS_URL")})
+    elif name == "simplefin":
+        write(Path(env["FINANCE_SECRETS_FILE"]), {k: SENTINELS[k] for k in ("PLAID_CLIENT_ID", "PLAID_SECRET", "AI_API_KEY")}
+              | {"PLAID_ENV": "production"})
     elif name == "ai":
         env["FINANCE_HERMES_BIN"] = str(tmp_path / "not-there")
     elif name == "alpaca":
         Path(env["HERMES_ALPACA_KEY_FILE"]).unlink()
+    elif name == "enablebanking":
+        env.pop("HERMES_ENABLEBANKING", None)
+        env.pop("ENABLE_BANKING_APP_ID")
     else:
         env["FINANCE_DATA_DIR"] = str(tmp_path / "elsewhere")
     rep, text, js = report(env)
@@ -208,6 +228,116 @@ def test_off_short_circuits_the_key_file(tmp_path):
     assert by_name(rep)["alpaca"]["status"] == "off"
     assert by_name(rep)["alpaca"]["detail"] == "disabled (HERMES_ALPACA=off)"
     assert_no_leak(text.stdout, text.stderr, js.stdout, js.stderr)
+
+
+def eb_env(tmp: Path, **extra) -> dict:
+    """An Enable Banking setup the check can look at, whether or not the optional signing package is installed."""
+    env = everything_set(tmp)
+    env.pop("HERMES_ENABLEBANKING", None)
+    return {**env, **extra}
+
+
+def test_simplefin_missing_ok_and_off_and_never_prints_the_link(tmp_path):
+    env = everything_set(tmp_path)
+    rep, text, js = report(env)
+    ok = by_name(rep)["simplefin"]
+    assert ok["status"] == "ok" and ok["optional"] is True
+    assert ok["fix"] == "README.md#integration-simplefin-bridge-banks-no-plaid-slot"
+    assert "ok simplefin" in text.stdout.splitlines()
+    assert_no_leak(text.stdout, text.stderr, js.stdout)
+    def sf(value):
+        e = dict(env)
+        e["HERMES_SIMPLEFIN"] = value
+        return by_name(report(e)[0])["simplefin"]
+    off = sf("off")
+    assert off["status"] == "off" and "SENTINEL" not in off["detail"]
+    for v in ("OFF", " off "):   # the transport disables itself only for the exact string
+        assert sf(v)["status"] == "ok"
+    (tmp_path / "secrets.env").write_text("PLAID_ENV=production\n")
+    miss = by_name(report(env)[0])["simplefin"]
+    assert miss["status"] == "missing" and miss["missing_keys"] == ["SIMPLEFIN_ACCESS_URL"]
+
+
+def test_enablebanking_with_nothing_set_is_missing_and_names_the_keys(tmp_path):
+    env = eb_env(tmp_path)
+    for k in ("ENABLE_BANKING_APP_ID", "ENABLE_BANKING_KEY_FILE"):
+        env.pop(k)
+    eb = by_name(report(env)[0])["enablebanking"]
+    assert eb["status"] == "missing" and eb["optional"] is True
+    assert eb["fix"] == "README.md#integration-european-bank-accounts"
+    if _have_jwt():
+        assert eb["missing_keys"] == ["ENABLE_BANKING_APP_ID", "ENABLE_BANKING_KEY_FILE"]
+    else:
+        assert "enablebanking" in eb["detail"] and "uv sync --extra enablebanking" in eb["detail"]
+
+
+@pytest.mark.skipif(not _have_jwt(), reason="needs the optional signing package")
+def test_enablebanking_configured_is_ok_and_leaks_no_id(tmp_path):
+    rep, text, js = report(eb_env(tmp_path))
+    eb = by_name(rep)["enablebanking"]
+    assert eb["status"] == "ok" and text.returncode == 0, text.stdout
+    assert "ok enablebanking" in text.stdout.splitlines()
+    assert_no_leak(text.stdout, text.stderr, js.stdout, js.stderr)
+
+
+@pytest.mark.skipif(not _have_jwt(), reason="needs the optional signing package")
+@pytest.mark.parametrize("what", ["open", "absent", "directory"])
+def test_enablebanking_unusable_key_file_is_an_error_with_a_fixed_sentence(tmp_path, what):
+    env = eb_env(tmp_path)
+    key = Path(env["ENABLE_BANKING_KEY_FILE"])
+    if what == "open":
+        key.chmod(0o644)
+    elif what == "absent":
+        key.unlink()
+    else:
+        key.unlink()
+        key.mkdir()
+    rep, text, js = report(env)
+    eb = by_name(rep)["enablebanking"]
+    assert eb["status"] == "error" and rep["missing"] == ["enablebanking"] and text.returncode == 1
+    assert "owner-only" in eb["detail"] or "can't be read" in eb["detail"]
+    assert_no_leak(text.stdout, text.stderr, js.stdout, js.stderr)
+
+
+@pytest.mark.skipif(not _have_jwt(), reason="needs the optional signing package")
+@pytest.mark.parametrize("value", ["OFF", " off ", "Off"])
+def test_enablebanking_only_the_literal_off_disables_it_as_sync_does(tmp_path, value):
+    """enablebanking.request() disables itself only for the exact string `off`; doctor must not say `off` for more."""
+    env = eb_env(tmp_path, HERMES_ENABLEBANKING=value)
+    eb = by_name(report(env)[0])["enablebanking"]
+    assert eb["status"] == "ok", eb
+
+
+@pytest.mark.skipif(not _have_jwt(), reason="needs the optional signing package")
+def test_enablebanking_checks_the_key_path_literally_as_the_signer_opens_it(tmp_path):
+    env = eb_env(tmp_path)
+    env["ENABLE_BANKING_KEY_FILE"] = " " + env["ENABLE_BANKING_KEY_FILE"]   # the signer would open this exact path
+    eb = by_name(report(env)[0])["enablebanking"]
+    assert eb["status"] == "error" and "can't be read" in eb["detail"], eb
+
+
+def test_enablebanking_kill_switch_is_off_and_exits_0(tmp_path):
+    env = eb_env(tmp_path, HERMES_ENABLEBANKING="off")
+    Path(env["ENABLE_BANKING_KEY_FILE"]).unlink()   # never looked at while off
+    rep, text, js = report(env)
+    eb = by_name(rep)["enablebanking"]
+    assert eb["status"] == "off" and eb["detail"] == "disabled (HERMES_ENABLEBANKING=off)"
+    assert text.returncode == 0 and rep["ok"] is True
+
+
+@pytest.mark.skipif(not _have_jwt(), reason="needs the optional signing package")
+def test_enablebanking_under_hermes_reads_hermes_names_only(tmp_path):
+    pem = "SENTINEL-eb-pem-77aa"
+    env = eb_env(tmp_path, HERMES_FINANCE_CREDENTIAL_SOURCE="hermes", ENABLE_BANKING_PRIVATE_KEY=pem)
+    env.pop("ENABLE_BANKING_KEY_FILE")   # the file isn't used there
+    rep, text, js = report(env)
+    eb = by_name(rep)["enablebanking"]
+    assert eb["status"] == "ok" and eb["keys"] == ["ENABLE_BANKING_APP_ID", "ENABLE_BANKING_PRIVATE_KEY"], eb
+    assert pem not in text.stdout + js.stdout
+    env.pop("ENABLE_BANKING_APP_ID")
+    eb = by_name(report(env)[0])["enablebanking"]
+    assert eb["status"] == "missing" and eb["missing_keys"] == ["ENABLE_BANKING_APP_ID"]
+    assert "Hermes" in eb["detail"]
 
 
 def test_database_states(tmp_path):

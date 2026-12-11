@@ -105,6 +105,7 @@ FEATURE_FILES = ("iconpick", "goals", "txmeta", "billcal", "rollover", "alpaca",
                  "pdfimport",                                                      # + 0.5's PDF import screens
                  "oncard",                                                         # + a loan held on a credit card
                  "budgets")                                                        # + polish P2A's grouped Budgets (last)
+STATIC_FILES["enablebanking.js"] = "text/javascript; charset=utf-8"
 STATIC_FILES["popclose.js"] = "text/javascript; charset=utf-8"   # B2: one close-on-scroll rule for every popover (no CSS)
 STATIC_FILES.update({f"{n}.js": "text/javascript; charset=utf-8" for n in FEATURE_FILES})
 STATIC_FILES.update({f"{n}.css": "text/css; charset=utf-8" for n in FEATURE_FILES})
@@ -959,6 +960,7 @@ def render_page(s: dict[str, Any], tailnet: bool = False, shell: dict[str, Any] 
 <script src="/static/settings.js" defer></script>
 <script src="/static/setup.js" defer></script>
 <script src="/static/import.js" defer></script>
+<script src="/static/enablebanking.js" defer></script>
 <script src="/static/popclose.js" defer></script>
 {''.join(f'<script src="/static/{n}.js" defer></script>' for n in FEATURE_FILES)}
 <script src="/static/app.js" defer></script>
