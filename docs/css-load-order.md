@@ -27,8 +27,8 @@ The app page (`web.render_page`):
 17. `reports.css`
 18. `forecasthover.css`
 19. `pdfimport.css`
-20. `accounttotals.css`
-21. `oncard.css`
+20. `oncard.css`
+21. `accounttotals.css`
 22. `budgets.css`
 23. `settings.css`
 24. `light.css`

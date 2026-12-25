@@ -67,14 +67,20 @@ def alpaca_equity(conn) -> float:
 
 
 def manual_sum(conn, kinds: tuple[str, ...]) -> float:
-    """The live manual accounts of these kinds; a loan held on a credit card is in the card's balance, so not again."""
+    """The live manual accounts of these kinds, hidden ones out (#47); a loan held on a credit card is in the
+    card's balance, so not again."""
     q = ",".join("?" * len(kinds))
     total = conn.execute(f"SELECT COALESCE(SUM(balance), 0) FROM manual_accounts WHERE archived_at IS NULL AND kind IN ({q}) "
                         f"AND 'manual:' || id NOT IN {HIDDEN}",
                         kinds).fetchone()[0]
-    held = gate_dbs.held_on_card(conn)   # a loan held on a card is in the card's balance, so not again
-    return total - conn.execute(f"SELECT COALESCE(SUM(balance), 0) FROM manual_accounts WHERE archived_at IS NULL "
-                                f"AND id IN ({','.join('?' * len(held)) if held else 'NULL'})", tuple(held)).fetchone()[0] if held else total
+    held = sorted(gate_dbs.held_on_card(conn) & set(
+        r[0] for r in conn.execute("SELECT id FROM manual_accounts WHERE archived_at IS NULL AND kind IN ({})".format(q), kinds)))
+    if not held:
+        return total
+    back = conn.execute(
+        f"SELECT COALESCE(SUM(balance), 0) FROM manual_accounts WHERE id IN ({','.join('?' * len(held))})",
+        held).fetchone()[0]
+    return total - back
 
 
 def by_sql(conn) -> dict:
