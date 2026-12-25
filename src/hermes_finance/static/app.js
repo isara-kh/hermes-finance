@@ -1752,7 +1752,7 @@
   function setMonth(m) {
     if (!MONTH_RE.test(m) || (S.page !== 'transactions' && m > thisMonth())) return;
     if (S.page === 'transactions' && TX.filters) {
-      TX.filters = {...TX.filters, since: '', until: '', window: '', txmonth: TX.filters.q ? '1' : ''};
+      TX.filters = {...TX.filters, since: '', until: '', window: '', account: TX.filters.account || [], txmonth: TX.filters.q ? '1' : ''};
       location.hash = hashFor('transactions', txParams(TX.filters), m);
       return;
     }
@@ -3537,14 +3537,15 @@
   const TX = {rows: [], total: 0, limit: 50, req: 0, filters: null, el: null, day: null};
   // polish P1: the picks that may repeat (any of them matches); the columns a header sorts by (the first click on one
   // goes its natural way: newest, A to Z, the biggest spend); an order is `${column}_${asc|desc}`, newest first by default
-  const TX_LISTS = ['category', 'group', 'tag'];
+  const TX_LISTS = ['category', 'group', 'tag', 'account'];
   const TX_COLS = [['date', 'Date', 'c-date', 'desc'], ['merchant', 'Merchant', 'c-m', 'asc'], ['account', 'Account', 'c-acct', 'asc'],
     ['category', 'Category', 'c-cat', 'asc'], ['amount', 'Amount', 'num', 'desc']];
   const TX_SORTS = TX_COLS.flatMap(([c]) => [`${c}_desc`, `${c}_asc`]);
   const txParams = (f) => ({q: f.q, category: f.category, group: f.group, uncategorized: f.uncategorized ? '1' : '', bank: f.bank,
-    since: f.since, until: f.until, window: f.window, txmonth: f.txmonth, source: f.source, tag: f.tag, kind: f.kind === 'all' ? '' : f.kind, sort: f.sort === 'date_desc' ? '' : f.sort});
-  const txFiltered = (f) => Boolean(f.q || f.category.length || f.group.length || f.uncategorized || f.bank || f.tag.length
-    || f.kind !== 'all' || f.source);
+    account: f.account, since: f.since, until: f.until, window: f.window, txmonth: f.txmonth, source: f.source, tag: f.tag,
+    kind: f.kind === 'all' ? '' : f.kind, sort: f.sort === 'date_desc' ? '' : f.sort});
+  const txFiltered = (f) => Boolean(f.q || f.category.length || f.group.length || f.uncategorized || f.bank || f.account.length
+    || f.tag.length || f.kind !== 'all' || f.source);
 
   // Window state lives in the hash. `month` remains the return context for ranges and automatic search.
   const txAutoAll = (f) => Boolean(f.q && !f.since && !f.until && !f.window && !f.txmonth);
@@ -3663,7 +3664,7 @@
     const kind = KINDS.some(([k]) => k === p.get('kind')) ? p.get('kind') : 'all';
     const list = (k) => [...new Set(p.getAll(k).filter(Boolean))];
     TX.filters = {q: p.get('q') || '', category: list('category'), group: list('group'), uncategorized: p.get('uncategorized') === '1',
-      bank: p.get('bank') || '', tag: list('tag'), kind, since: p.get('since') || '', until: p.get('until') || '',
+      bank: p.get('bank') || '', account: list('account'), tag: list('tag'), kind, since: p.get('since') || '', until: p.get('until') || '',
       window: p.get('window') || '', txmonth: p.get('txmonth') || '', source: p.get('source') || '', sort: TX_SORTS.includes(p.get('sort')) ? p.get('sort') : 'date_desc'};
     fill($('page'), h('div', {class: 'fbar'}, skel('sk-line')), skeleton(['card s3']));
     const [cats, accts] = await Promise.all([ensureCategories(), ensureAccounts().catch(() => null)]);

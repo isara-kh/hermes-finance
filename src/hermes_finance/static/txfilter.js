@@ -21,7 +21,7 @@
     return GROUPS;
   };
   const picks = (f) => f.category.length + f.group.length + (f.uncategorized ? 1 : 0) + f.tag.length + (f.bank ? 1 : 0)
-    + (f.source ? 1 : 0);
+    + f.account.length + (f.source ? 1 : 0);
   // The income sources Cash flow counts (reports.INCOME_LABELS): a row opens Transactions on one of them (?source=)
   const SOURCES = {paychecks: 'Paychecks', interest_tax_refunds: 'Interest and tax refunds', other: 'Other income'};
   const groupOf = (data, name) => (data ? data.groups.find((g) => g.categories.some((c) => c.name === name)) : null);
@@ -81,12 +81,13 @@
       f.category.map((c) => chip('category', c, drop('category', c))),
       f.tag.map((t) => chip('tag', t, drop('tag', t))),
       f.bank ? chip('bank', f.bank, () => updateTx({bank: ''})) : null,
+      f.account.map((a) => chip('account', acctNameOf(a), drop('account', a))),
       f.source ? chip('source', SOURCES[f.source] || f.source, () => updateTx({source: ''})) : null,
       sorted ? h('button', {class: 'tfchip tfsortc', type: 'button', 'aria-label': `Sorted by ${SORT_NAMES[f.sort]}: back to newest first`,
         onclick: then(() => updateTx({sort: 'date_desc'}))}, icon('sort'), SORT_NAMES[f.sort], icon('x')) : null,
       picks(f) ? [txWindowParams().month ? h('span', {class: 'tfsum'}, `${plural(d.total, 'payment')} · `, h('b', {class: d.sum < 0 ? 'in' : ''}, signed(d.sum || 0))) : null,
         h('button', {class: 'lnk tfclr', type: 'button',
-          onclick: then(() => updateTx({category: [], group: [], uncategorized: false, tag: [], bank: '', source: ''}))}, 'Clear all')] : null);
+          onclick: then(() => updateTx({category: [], group: [], uncategorized: false, tag: [], bank: '', account: [], source: ''}))}, 'Clear all')] : null);
     row.classList.toggle('sortonly', !picks(f));
     row.hidden = false;
   }
@@ -123,7 +124,7 @@
     const id = `tf${++uid}`;
     // the draft: what "Show N payments" applies
     const D = {category: new Set(f.category), group: new Set(f.group), uncategorized: f.uncategorized, tag: new Set(f.tag),
-      bank: f.bank, sort: f.sort};
+      bank: f.bank, account: new Set(f.account), sort: f.sort};
     let facets = null;
     let total = TX.total;
     const expanded = new Set(data.groups.filter((g) => D.group.has(g.name) || g.categories.some((c) => D.category.has(c.name)))
@@ -138,6 +139,7 @@
     const tree = h('div', {class: 'tftree', role: 'group', 'aria-label': 'Categories'});
     const tagBox = h('div', {class: 'tftags'});
     const bankBox = h('div', {class: 'tfpills', role: 'group', 'aria-label': 'Bank'});
+    const acctBox = h('div', {class: 'tfaccts'});
     const sortSel = h('select', {class: 'tfsort', 'aria-label': 'Sort by'},
       Object.entries(SORT_NAMES).map(([k, label]) => h('option', {value: k, selected: k === D.sort}, label)));
     sortSel.addEventListener('change', () => { D.sort = sortSel.value; });
@@ -240,7 +242,13 @@
       fill(tagBox, head, h('div', {class: 'tfddp'}, all.length > 6 ? tq : null, list, h('p', {class: 'tfnote'}, 'Matches any selected tag')));
     }
 
-    function drawBanks() {
+    const acctNameOf = (id) => {
+    const f = (facets && facets.accounts || []).find((a) => a.account_id === id)
+      || (TX.el.accts || []).find((a) => a.account_id === id);
+    if (!f) return id;
+    return `${f.name || 'Account'}${f.mask ? ` ••${f.mask}` : ''}`;
+  };
+  function drawBanks() {
       const pill = (value, label) => h('button', {class: 'tfpill', type: 'button', 'aria-pressed': String(D.bank === value),
         onclick: () => { D.bank = value; changed(); }}, label);
       fill(bankBox, pill('', 'All banks'), TX.el.banks.map((b) => pill(b, b)));
@@ -249,7 +257,7 @@
     function summary() {
       const on = [D.uncategorized ? 'Uncategorized' : null, ...[...D.group].map((g) => `${g} (all)`),
         ...[...D.category].map((c) => catLabel(c)),
-        ...[...D.tag].map((x) => `#${x}`), D.bank || null].filter(Boolean);
+        ...[...D.tag].map((x) => `#${x}`), D.bank || null, ...[...D.account].map((a) => acctNameOf(a))].filter(Boolean);
       const k = D.category.size + D.group.size + (D.uncategorized ? 1 : 0);
       catCount.textContent = k ? `${k} selected` : '';
       sub.textContent = on.length ? `${on.length} active · ${on.join(', ')}` : 'Nothing picked: every payment shows';
@@ -263,7 +271,7 @@
       const mine = ++ask;
       try {
         const d = await api('/api/transactions', {...txParams({...TX.filters, category: [...D.category], group: [...D.group],
-          uncategorized: D.uncategorized, tag: [...D.tag], bank: D.bank}), ...txWindowParams(), kind: TX.filters.kind, limit: 1, facets: 1});
+          uncategorized: D.uncategorized, tag: [...D.tag], bank: D.bank, account: [...D.account]}), ...txWindowParams(), kind: TX.filters.kind, limit: 1, facets: 1});
         if (mine !== ask || !OPEN) return;
         facets = d.facets;
         total = d.total;
@@ -277,12 +285,28 @@
       clearTimeout(timer);
       timer = setTimeout(refresh, 120);
     }
+    function drawAccounts() {
+      const all = facets ? facets.accounts : [];
+      const extra = [...D.account].filter((id) => !all.some((a) => a.account_id === id))
+        .map((id) => ({account_id: id, name: acctNameOf(id), mask: null, institution: null, count: 0}));
+      const rows = [...extra, ...all].map((a) => h('label', {class: 'tfr'},
+        box(D.account.has(a.account_id), false, (on) => {
+          if (on) D.account.add(a.account_id); else D.account.delete(a.account_id);
+          changed();
+        }, acctNameOf(a.account_id)),
+        h('span', {class: 'tft'}, acctNameOf(a.account_id),
+          a.institution ? h('span', {class: 'tfsub2'}, ` · ${a.institution}`) : null),
+        n(a.count)));
+      fill(acctBox, rows.length ? rows : h('p', {class: 'tfnone'}, 'No accounts yet.'));
+    }
+
     function draw() {
       const focused = document.activeElement;
       const label = focused && focused.closest && focused.closest('.tfd') && focused.getAttribute('aria-label');
       drawTree();
       drawTags();
       drawBanks();
+      drawAccounts();
       summary();
       if (label && !root.contains(focused)) {   // the row redrawn: focus back on its box
         const again = [...root.querySelectorAll('[aria-label]')].find((el) => el.getAttribute('aria-label') === label);
@@ -291,7 +315,7 @@
     }
     function apply() {
       updateTx({category: [...D.category], group: [...D.group], uncategorized: D.uncategorized, tag: [...D.tag], bank: D.bank,
-        sort: D.sort});
+        account: [...D.account], sort: D.sort});
       closeDrawer();
     }
     function reset() {
@@ -300,6 +324,7 @@
       D.tag.clear();
       D.uncategorized = false;
       D.bank = '';
+      D.account.clear();
       changed();
     }
     q.addEventListener('input', drawTree);
@@ -313,6 +338,7 @@
       sec('Category', catCount, h('div', {class: 'tfsearch'}, icon('search'), q), tree),
       sec('Tags', null, tagBox),
       sec('Bank', null, bankBox),
+      sec('Account', null, acctBox),
       h('section', {class: 'tfs tfsorts'}, h('div', {class: 'tfsh'}, h('h3', {}, h('label', {for: `${id}-s`}, 'Sort'))),
         Object.assign(sortSel, {id: `${id}-s`}))),
     h('div', {class: 'tfft'}, h('button', {class: 'btn ghost', type: 'button', onclick: reset}, 'Reset'), showBtn));
