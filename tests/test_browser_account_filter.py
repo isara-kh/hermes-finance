@@ -110,10 +110,8 @@ def test_the_drawer_picks_accounts_applies_them_and_the_chips_clear_them(site, c
     act(chrome, "[...document.querySelectorAll('.tfd .tfaccts .tfr')][1].querySelector('.tfc').click()", 300)
     s = act(chrome, "document.querySelector('.tfd .tfft .btn.w').click()", 800)
     assert sorted(params(s["hash"])["account"]) == sorted([first_id, second_id]) and s["badge"] == "2"
-    label = chrome.js(T + "(()=>{const c=[...document.querySelectorAll('#page .txchips .tfchip')]" +
-                      ".find((x)=>(x.getAttribute('aria-label')||'').startsWith('Remove account'));" +
-                      "return c?c.getAttribute('aria-label'):null;})()")
-    assert label and label.startswith("Remove account "), label
+    label = chrome.js("(()=>{const c=[...document.querySelectorAll('#page .txchips .tfchip')].find((x)=>(x.getAttribute('aria-label')||'').startsWith('Remove '));return c?c.getAttribute('aria-label'):null;})()")
+    assert label and first_name in label, label
     s = act(chrome, f"document.querySelector('#page .txchips .tfchip[aria-label=\\\"{label}\\\"]').click()", 700)
     assert params(s["hash"])["account"] == [second_id] and s["badge"] == "1", params(s["hash"])
     assert any(second_name in c for c in s["chips"]), s["chips"]
