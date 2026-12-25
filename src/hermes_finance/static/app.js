@@ -3682,10 +3682,15 @@
       'aria-pressed': String(k === f.kind), dataset: {kind: k}, onclick: () => updateTx({kind: k})}, label));
     const banks = accts ? banksOf(accts).map((b) => b.name) : [];
     if (f.bank && !banks.includes(f.bank)) banks.push(f.bank);
+    // per-account labels for the Filters drawer (txfilter.js): Plaid accounts know their id, manual ones are manual:<id>
+    const acctList = accts ? [
+      ...banksOf(accts).flatMap((b) => (b.accounts || []).map((a) => ({account_id: a.account_id, name: a.name, mask: a.mask, institution: b.name}))),
+      ...(accts.manual || []).filter((m) => !m.archived_at).map((m) => ({account_id: `manual:${m.id}`, name: m.name, mask: null, institution: m.institution})),
+    ] : [];
     const tbody = h('tbody');
     const head = h('tr');
     const more = h('button', {class: 'more', type: 'button', hidden: true, onclick: () => loadTx(S.token, false)});
-    TX.el = {tbody, more, chips, cats, head, banks: banks.sort()};
+    TX.el = {tbody, more, chips, cats, head, banks: banks.sort(), accts: acctList};
     renderTxWindowControl();
     drawTxHead();
     fill($('page'),
