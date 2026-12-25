@@ -775,7 +775,7 @@ JSON: {today, month, is_current, days_in_month, days_left,
 usage: finance txns [-h] [--json] [--month YYYY-MM] [--since 30d|YYYY-MM-DD] [--until YYYY-MM-DD]
                     [--category NAME] [--merchant TEXT] [--account MASK|NAME] [--limit N]
                     [--search TEXT] [--flagged] [--uncategorized] [--tag NAME] [--group NAME]
-                    [--sort ORDER]
+                    [--account-pick ID] [--sort ORDER]
 
 Transactions, newest first. Read-only (the database is opened read-only; never calls Plaid). Same numbers as the dashboard. Money is signed as in the app: spend and money out positive, refunds and income negative. Dates are local. Bad arguments exit 2.
 
@@ -787,6 +787,8 @@ options:
   --uncategorized       only rows without a decided category (undecided Other, or none)
   --tag NAME            only rows with this tag (case-insensitive; repeat for any)
   --group NAME          only rows in this category group (case-insensitive)
+  --account-pick ID     only rows on this account id (a Plaid account_id or manual:<id>; repeat
+                        for any, the page's ?account=)
   --sort ORDER          see below
 
 filters (each one narrows; all are validated):
@@ -806,13 +808,15 @@ authorized, then by id (the Transactions page's order).
                     amount (e.g. 465.10)
   --tag NAME        only rows with this tag; repeat it for any of several
   --group NAME      only rows in a category of this group (Food, Bills, ...); a split purchase by any of its lines
+  --account-pick ID only rows on this account id (Plaid account_id or manual:<id>); repeat for any of several.
+                    Composes with --account (by last digits or name); the Transactions page's ?account= picks
   --sort ORDER      date_desc (default), date_asc, amount_desc, amount_asc, merchant_asc, merchant_desc,
                     category_asc, category_desc, account_asc, account_desc (amount: Plaid sign, money out first)
   --flagged         flagged by the AI and not decided by you since
   --uncategorized   under Other and nobody decided it (not confirmed or changed by the AI, not filed there
                     by you or your rule), or with no category at all
 
-JSON: {today, period, filters: {category, merchant, account, search, flagged, uncategorized, tag?, group?, sort},
+JSON: {today, period, filters: {category, merchant, account, search, flagged, uncategorized, tag?, group?, account_pick?, sort},
         total, count, limit, counts: {all, review, spend, income, transfers},
         rows: [{transaction_id, date, name, merchant, merchant_name, amount, category, category_source, account,
                 account_name, account_mask, institution_name, pending, ai_flagged, review, ai_note, is_income,

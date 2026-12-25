@@ -771,6 +771,7 @@ definition each, in `src/hermes_finance/tooldefs.py`, shared by:
 
 `finance serve` renders one HTML shell; `static/app.js` draws the pages from a JSON API. Hash routes:
 `#/overview`, `#/transactions` (filters in the query: `?category=Shopping`, `?bank=Chase`,
+`?account=` (an account id, `manual:<id>` for a hand-entered account; repeat for any of several),
 `?kind=review|spend|income|transfers`, `?q=`, `?source=paychecks|interest_tax_refunds|other` for one income
 source of the Cash flow report), `#/budgets`, `#/recurring`, `#/accounts`, `#/investments`,
 `#/debt`, `#/settings`, `#/setup` (first run); `?month=YYYY-MM` picks a past month on Overview/Transactions/Budgets.
@@ -958,6 +959,7 @@ All behind the same Host/Origin/identity gate as the page. GETs take `?month=YYY
 | `goals [--json]` | Read-only: the goals (Save up, Pay off, Monthly savings) with progress, %, what's left and pace, the savings accounts suggested as goals, and each account's unassigned money. Same numbers as the Goals page and the `finance_goals` tool. |
 | `alpaca-sync [--json]` | The Alpaca live account's daily read-only snapshot (equity, cash, positions). Nothing to do without its key file; exit 1 when it failed or the account isn't ACTIVE (the daily run carries on). Runs in `scripts/finance_daily_prerun.sh` after `revalue`. |
 | `txns ... --tag NAME` | Only transactions with that tag; `--search` also matches notes and tags. |
+| `txns ... --account-pick ID` | Only transactions on this account id (repeat for any); the page's `?account=`. `--account` (last digits or name) is unchanged. |
 
 - **Goals** (`#/goals`, the Overview's fourth tile, `goals.py`). Made only from a template, only when you tap Create.
   *Save up*: a target (and optionally a month); progress from a whole account's balance, part of an account (an
