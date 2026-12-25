@@ -235,6 +235,21 @@ PAID_JS = """(() => { const f = window.fetch;
     return new Response(JSON.stringify(d), {status: r.status, headers: {'Content-Type': 'application/json'}}); };
   location.hash = '#/settings?plan=paid'; return 1; })()"""
 
+# #47: accounts left out of the totals, answered in the page like PAID_JS: the first two are hidden, the third is a
+# duplicate copy, on Settings, on the "accounts left out" line and in the Transactions filter; nothing is saved
+HIDDEN_JS = """(() => { const f = window.fetch;
+  window.fetch = async (u, o) => { const r = await f(u, o), url = String(u), list = url.includes('/api/accounts/visibility');
+    if (!list && !(url.includes('/api/transactions?') && url.includes('facets=1'))) return r;
+    const d = await r.json(), all = list ? d.accounts : d.facets.accounts;
+    if (list && all.length > 2) {
+      const [a, b, c] = all; a.state = b.state = 'hidden'; c.state = 'duplicate';
+      c.duplicate_of = {id: all[3].id, name: all[3].name, institution: all[3].institution, hidden: false};
+      c.pair = {simplefin: c.id, plaid: all[3].id, simplefin_name: c.name, plaid_name: all[3].name, mask: c.mask, picked: 'plaid'};
+      d.counts = {counted: all.length - 3, hidden: 2, duplicate: 1};
+    } else if (!list) all.slice(-2).forEach((a) => { a.state = 'hidden'; });
+    return new Response(JSON.stringify(d), {status: r.status, headers: {'Content-Type': 'application/json'}}); };
+  location.hash = `${location.hash.split('?')[0]}?window=all`; return 1; })()"""
+
 
 def sync_state(kind: str, ready: str) -> list[str]:
     # Pin the brief panel in the readiness microtask, before any settling/CDP round trip can outlast its 4s timer.
@@ -247,7 +262,7 @@ REVEAL_NB = ("(() => { const m = document.querySelector('#page .nb button.more')
 
 
 # (name, page, steps, scope, when): steps are JS run in order after the page loads (each followed by a short wait);
-# scope is where the checks look (page | modal | panel | drawer | txpanel | syncp); when: "all" or "phone" / "wide" only, or
+# scope is where the checks look (page | modal | panel | drawer | txpanel | syncp | filters); when: "all" or "phone" / "wide" only, or
 # (TASK-19) "dock" / "nodock": 1400px and wider, where the transaction sheet docks beside the table, or narrower.
 STATES: list[tuple[str, str, list[str], str, str]] = [
     *[(p, p, [], "page", "all") for p in PAGES],
@@ -256,6 +271,9 @@ STATES: list[tuple[str, str, list[str], str, str]] = [
      "page", "all"),
     ("reports-forecast", "reports", [click("#page .rp-views button", "Forecast"), wait_for("#page .rp-fsvg")],
      "page", "all"),
+    ("reports-inflows", "reports", [click("#page .rp-views button", "Forecast"),
+     wait_for(".rp-inflow-manager > summary"), click(".rp-inflow-manager > summary"),
+     wait_for(".rp-inflow-manager[open] .rp-inflow-body")], "inflows", "all"),
     ("transactions-review", "transactions", [click(".fbar .fchip[data-kind=review]")], "page", "all"),
     # Prefer the capped category Planned control; nocaps reaches the same editor through its category Set control. The editor
     # is the app's modal sheet (bottom sheet on a phone, centred dialog from 1024px), so it is audited as one.
@@ -341,6 +359,14 @@ STATES: list[tuple[str, str, list[str], str, str]] = [
     ("settings-login-setup", "settings", [click("#page .choice", "Built-in login"), wait_for("#sheet .wiz")], "modal", "all"),
     ("settings-new-token", "settings", [click("#page .sc button.lnk", "New token")], "page", "all"),
     ("settings-carfax-how", "settings", [click("#page details.cfg summary", "How")], "page", "all"),
+    ("settings-hidden", "settings", [HIDDEN_JS, wait_for("#page .actgroup[data-state=duplicate] .btn", SLOW)], "page", "all"),   # #47
+    ("settings-account", "settings", [click("#page button.actrow")], "modal", "all"),
+    ("settings-sections", "settings", [click("#page button.actrow"), click("#sheet [data-want=some]"), wait_for("#sheet .actsecs .tgl"),
+                                       click("#sheet .actsecs .tgl")], "modal", "all"),
+    ("left-out", "budgets", [HIDDEN_JS, wait_for("#page .actout button", SLOW), click("#page .actout button")], "modal", "all"),
+    ("tx-filter-accounts", "transactions", [HIDDEN_JS, wait_for("#page .txleft button", SLOW), click("#page .tfbtn"),
+                                            wait_for(".tfd [aria-label=\"Any account\"]"), click(".tfd [aria-label=\"Any account\"]"),
+                                            wait_for(".tfaccts .tfh2", SLOW)], "filters", "all"),
     ("settings-paid", "settings", [PAID_JS, wait_for("#page .seg [data-k=paid][aria-pressed=true]", SLOW)], "page", "all"),
     *[(f"setup-{k}", f"setup?step={k}", [], "page", "all") for k in range(1, 7)],
     ("import-drop", "accounts", [click("[data-add=home]"), click("#sheet .opt", "Import a file"), wait_for("#sheet .drop")], "modal", "all"),
@@ -453,14 +479,77 @@ STATES += [
                                 wait_for("#chat .appr[data-status=pending]", SLOW), click("#chat .appr .btn", "Approve"),
                                 wait_for("#chat .appr[data-status=pending] .apres.bad", SLOW)], "chat", "all"),
 ]
+# Issue #61: Enable Banking's screens, answered in the page like CHAT_JS (the gates' servers have it switched off, and no DB
+# has such a connection): four connections (fine, ending, ended, and one from before 0.9), the set-up, the country and
+# bank, the trip to the bank with both of its sheets, and an address that is wrong or too late. tests/
+# test_browser_enablebanking.py drives the same screens through the real server.
+EUROPE_JS = r"""((setup) => {
+  const f = window.fetch, day = (n) => new Date(Date.now() + n * 864e5).toISOString();
+  const ans = (body, status = 200) => Promise.resolve(new Response(JSON.stringify(body), {status, headers: {'Content-Type': 'application/json'}}));
+  const item = (id, name, until, more) => ({item_id: id, institution_id: `ins_eb_${id}`, institution_name: name, connection_label: name, provider: 'enablebanking',
+    status: 'active', removed_at: null, error_message: null, last_sync_at: day(-0.1), consent_until: day(until), consent_country: 'ES', closes_at_bank: true,
+    accounts: [{}, {}], products: [], ...more});
+  const items = [item('a', 'BBVA', 120), item('b', 'Banco de Sabadell', 9), item('c', 'CaixaBank', -3, {status: 'login_required'}),
+    item('d', 'Caja Rural de Asturias y Cooperativa de Credito', 120, {closes_at_bank: false, consent_country: null})];
+  const banks = ['Abanca', 'Banco de Sabadell', 'Bankinter', 'BBVA', 'CaixaBank', 'Caja Rural de Asturias y Cooperativa de Credito', 'ING', 'Kutxabank'];
+  const attempt = {id: 'a1', status: 'waiting', bank: 'Banco de Sabadell', country: 'ES', expires_at: new Date(Date.now() + 6e5).toISOString(), listening: true, renew: null, error: null};
+  window.open = () => ({location: {replace() {}}, document: {body: {}}, close() {}});
+  window.fetch = (u, o) => {
+    const url = new URL(String(u), location.href), p = url.pathname.replace('/api/enablebanking', '');
+    if (url.pathname === '/api/accounts') return f(u, o).then((r) => r.json()).then((j) => ans({...j, items: [...j.items, ...items]}));
+    if (!url.pathname.startsWith('/api/enablebanking')) return f(u, o);
+    if (p === '') return ans(setup ? {state: 'package', missing: [], hermes: true} : {state: 'ok', missing: [], hermes: true});
+    if (p === '/countries') return ans({countries: ['ES', 'FI', 'GB']});
+    if (p === '/banks') return ans({country: 'ES', banks: banks.map((name, i) => ({id: `ins_eb_${i}`, name, logo: false}))});
+    if (p === '/connect') return ans({attempt, url: 'https://auth.enablebanking.com/ais/start'});
+    if (p === '/finish') return JSON.parse(o.body).url.includes('late')
+      ? ans({error: 'This address ran out after 10 minutes. Nothing was connected. Start again at the bank to get a new one.', code: 'expired'}, 409)
+      : ans({error: "That's a different page. Copy the address of the page that didn't load. It starts with http://127.0.0.1:18765", code: 'wrong'}, 400);
+    return ans({attempt});
+  };
+  sessionStorage.removeItem('hf.eb.attempt');
+  localStorage.removeItem('hf.eb.country');
+  window.dispatchEvent(new HashChangeEvent('hashchange'));
+  return 1;
+})"""
+EUROPE_WAY = [click("[data-add=home]"), click("#sheet .opt", "Link a bank"), wait_for("#sheet .eb-way"), click("#sheet .eb-way")]
+EUROPE_BANK = [f"{EUROPE_JS}(false)", wait_for("#page .eb-conn"), *EUROPE_WAY, wait_for("#eb-country option[value=ES]"),
+               "(() => { const s = document.getElementById('eb-country'); s.value = 'ES'; s.dispatchEvent(new Event('change')); return 1; })()",
+               wait_for("#sheet .eb-bank"), click("#sheet .eb-bank[data-bank=ins_eb_1]")]
+EUROPE_WAIT = [*EUROPE_BANK, click("#sheet .row .btn", "Go to"), wait_for("#sheet .eb-wait")]
+EUROPE_STEPS = [*EUROPE_WAIT, click("#sheet .eb-other"), wait_for("#eb-address")]
+
+
+def europe_paste(url: str) -> list[str]:
+    return [*EUROPE_STEPS, FILL.format(sel="#eb-address", v=url), click("#sheet .row .btn", "Finish connecting"),
+            wait_for("#sheet .eb-err:not(:empty)")]
+
+
+STATES += [
+    ("europe-rows", "accounts", [f"{EUROPE_JS}(false)", wait_for("#page .eb-conn")], "page", "all"),
+    ("europe-menu", "accounts", [f"{EUROPE_JS}(false)", wait_for("#page .eb-conn"),
+                                 "(document.querySelector('#page .eb-more').scrollIntoView({block: 'center'}), 1)",
+                                 click("#page .eb-more"), wait_for(".eb-menu")], "page", "all"),
+    ("europe-disconnect", "accounts", [f"{EUROPE_JS}(false)", wait_for("#page .eb-conn"),
+                                       "([...document.querySelectorAll('#page .eb-more')].pop().click(), 1)",
+                                       click(".eb-menu .eb-item", "Disconnect"), wait_for("#sheet .eb-warnbox")], "modal", "all"),
+    ("europe-setup", "accounts", [f"{EUROPE_JS}(true)", wait_for("#page .eb-conn"), *EUROPE_WAY, wait_for("#sheet .eb-steps")], "modal", "all"),
+    ("europe-bank", "accounts", EUROPE_BANK, "modal", "all"),
+    ("europe-waiting", "accounts", EUROPE_WAIT, "modal", "all"),
+    ("europe-steps", "accounts", EUROPE_STEPS, "modal", "all"),
+    ("europe-wrong", "accounts", europe_paste("https://bank.example/"), "modal", "all"),
+    ("europe-expired", "accounts", europe_paste("http://127.0.0.1:18765/late"), "modal", "all"),
+]
 # TASK-21: these run at every width (the five pages' and the three phones') in both themes, with the tap check on phones
 EVERY_WIDTH = {"recurring-bill-est", "bill-sheet", "recurring-every-2-months", "track-sheet", "track-sheet-varies",
                "sync-busy", "sync-result", "sync-relogin", "sync-refresh-one",   # (TASK-22f: the sync header and panel)
+               "settings-hidden", "settings-account", "settings-sections", "left-out", "tx-filter-accounts",   # (#47: hidden accounts)
                "settings-paid",                                                  # (TASK-22g: the Paid plan's line)
                "chat-closed", "chat-open", "chat-answer", "chat-approved",       # (TASK-23: the Ask panel,
                "chat-error", "chat-retry",                                       #  and its two failure states)
-               "rules-list", "rules-search", "rules-edit", "rules-delete", "rules-suggestions"}   # (TASK-24: the rules
+               "rules-list", "rules-search", "rules-edit", "rules-delete", "rules-suggestions",   # (TASK-24: the rules
                                                                                  #  page and its sheets)
+               "europe-rows", "europe-menu", "europe-bank", "europe-steps"}       # (issue #61: Enable Banking)
 # the pages every width x theme sees (the rest: CORE_WIDTHS, dark)
 EVERY = {*PAGES, "settings", *(f"setup-{k}" for k in range(1, 7)), "import-drop", "import-csv", "import-ofx"}
 
@@ -519,7 +608,9 @@ const fail = (check, rule, els, detail) => V.push({check, rule, what: els.map(wh
 const roots = {page: [document.querySelector('main'), document.getElementById('side'), document.getElementById('tabbar')],
   modal: [document.getElementById('sheet')], panel: [document.getElementById('panel')], drawer: [document.getElementById('side')],
   syncp: [document.getElementById('syncp')],
+  filters: [document.querySelector('.tfd')],   // the Transactions filter drawer
   chat: [document.getElementById('chat')],   // TASK-23: the Ask panel
+  inflows: [document.querySelector('.rp-inflow-manager[open]')],
   txpanel: [document.getElementById('txpanel'), document.querySelector('main')]}[scope]
   .filter(Boolean);
 const shown = (el) => {

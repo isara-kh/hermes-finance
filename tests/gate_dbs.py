@@ -16,7 +16,8 @@ checks run against. No real data, no Plaid.
            record of (no estimate, the drawn house); and (TASK-15) a saved Custom net worth selection with groups counted
            in part (Cash, Credit cards, Vehicles), left out (Investments, Property) and whole (Loans); and (issue #41) a
            second Nova login stored as `pending_verification` — its row, its Check again / Cancel pair and its Overview
-           alert are drawn by the layout and controls gates at every planned width in both themes
+           alert are drawn by the layout and controls gates at every planned width in both themes; the gate's full build
+           also includes two otherwise identical planned refunds, one already matched to a posted deposit
   nocaps   build only, caps removed: the suggestions hero, "Track a loan", no investment history; a car with no
            estimate yet whose Carfax check hit the bot wall (paused for 7 days: the explained fallback)
   empty    one bank, one checking account: "Nothing owed", no investments, ghost rows
@@ -35,9 +36,13 @@ checks run against. No real data, no Plaid.
            ACTIVE snapshots with two positions and cash, its cached site icon); and TASK-21's bills (add_bills): a gas
            bill whose amount changes, LADWP tracked by hand every 2 months with its usual amount, a pending agent change;
            and TASK-22f's payment in transit (add_transit): $212.34 from Nova Checking to the Chase card ••3591 yesterday;
+           and issue #67's synced loans (add_synced_loans): the Condo's mortgage with its payment, rate and payoff, and the
+           Cabin's, whose bank reports the balance only
            and a loan held on a credit card (add_loan_on_card): the manual Example Card's balance includes the $900 left
            on a 0% Tyre plan billed through it, listed under Loans and counted once, in the card
-  (only full and features have a saved Custom selection: on the other four the first read saves TASK-14's "Cash & debts" one)
+  leftout  issue #47: features with one card hidden everywhere and another left out of Budgets and the Transactions list,
+           so a page's total counts other accounts than the next page's
+  (only full, features and leftout have a saved Custom selection: on the other four the first read saves TASK-14's "Cash & debts" one)
 
     uv run python tests/gate_dbs.py /tmp/some-dir        # writes full.db, nocaps.db, empty.db, ... there
 """
@@ -53,9 +58,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import demo_data  # noqa: E402
 from pngtools import logo_png, make_png  # noqa: E402
 
-from hermes_finance import auth, config, db, insights, manual, photos, prefs, usage, valuation  # noqa: E402
+from hermes_finance import api, auth, config, db, insights, manual, photos, prefs, usage, valuation  # noqa: E402
 
-KINDS = ("full", "nocaps", "empty", "history-empty", "onepoint", "features")
+KINDS = ("full", "nocaps", "empty", "history-empty", "onepoint", "features", "leftout")
 
 
 def _valued(conn, account_id: int, value: float, source: str, miles: int | None, day: date, follow: bool,
@@ -196,6 +201,19 @@ def _txn(conn, tid: str, account_id: str, item_id: str, day: str, name: str, mer
                  "pending, pfc_primary, pfc_detailed, logo_url, raw_json, first_seen_at, updated_at) "
                  "VALUES (?,?,?,?,?,?,?,0,?,?,?,'{}',?,?)", (tid, account_id, item_id, day, name, merchant, amount, *pfc,
                                                               demo_data.LOGOS + logo if logo else None, day, day))
+
+
+def add_forecast_inflows(conn, today: date) -> None:
+    """Keep both sides of the match transition in one synthetic DB; neither audit has to save anything."""
+    deposit = "gate_refund_deposit"
+    with conn:
+        _txn(conn, deposit, "acc_nova_chk", "demo_nova", today.isoformat(), "Workshop deposit", None, -120.25,
+             ("INCOME", "INCOME_OTHER_INCOME"))
+    plan = {"date": (today + timedelta(days=5)).isoformat(), "amount": 127.43, "account_id": "acc_nova_chk"}
+    api.save_settings(conn, {"reports_planned_inflows": [
+        {**plan, "label": "Planned refund"},
+        {**plan, "label": "Matched refund", "matched_transaction_id": deposit},
+    ]}, today=today)
 
 
 def add_pending_connection(conn) -> None:
@@ -552,7 +570,26 @@ def add_bills(conn, today: date) -> None:
                              "Claude Desktop")
 
 
-def build_features(path: Path, today: date | None = None) -> None:
+def add_synced_loans(conn, today: date) -> None:
+    """Issue #67: two mortgages a bank syncs, each linked to a home, so the gates draw the loan picker with a synced loan
+    and both cards: everything reported (the Condo), and only the balance (the Cabin)."""
+    due = demo_data_month_day(today, 1, 1)
+    loans = (("acc_nova_mtg", "Nova Home Mortgage", "2093", 268410.55, "Condo"),
+             ("acc_nova_mtg2", "Nova Second Home Loan", "4417", 402115.2, "Cabin"))
+    with conn:
+        for account_id, name, mask, balance, home in loans:
+            conn.execute("INSERT INTO accounts (account_id, item_id, name, mask, type, subtype, current_balance, iso_currency, "
+                         "updated_at) VALUES (?, 'demo_nova', ?, ?, 'loan', 'mortgage', ?, 'USD', ?)",
+                         (account_id, name, mask, balance, db.now()))
+            conn.execute("INSERT INTO balance_snapshots (account_id, date, current, iso_currency) "
+                         "SELECT ?, date, ?, 'USD' FROM (SELECT DISTINCT date FROM balance_snapshots)", (account_id, balance))
+            conn.execute("UPDATE manual_accounts SET linked_account_id = ? WHERE kind = 'property' AND name = ?", (account_id, home))
+        conn.execute("INSERT INTO liabilities (account_id, kind, item_id, minimum_payment_amount, next_payment_due_date, "
+                     "interest_rate, updated_at) VALUES ('acc_nova_mtg', 'mortgage', 'demo_nova', 1742.18, ?, 4.125, ?)",
+                     (due, db.now()))
+
+
+def build_features(path: Path, today: date | None = None, synced_loans: bool = True) -> None:
     today = today or date.today()
     # The demo is built from this DB (scripts/build_demo.py), so it keeps the pending connection out: a visitor cannot
     # resolve it in a read-only demo, and a stuck "Waiting for verification" row would be the only thing to click. The
@@ -560,18 +597,37 @@ def build_features(path: Path, today: date | None = None) -> None:
     build_full(path, today, pending=False)
     conn = db.connect(path)
     add_features(conn, today)
+    if synced_loans:   # not in the demo: scripts/build_demo.py adds its own mortgage
+        add_synced_loans(conn, today)
+    conn.close()
+
+
+HIDDEN = "acc_usb_cc"       # leftout's card hidden everywhere: a balance history, and spending this month
+LEFT_OUT = "acc_chase_cc"   # ... and its card left out of two sections, which then differ from Spending on purpose
+LEFT_OUT_OF = ("budgets", "transactions")
+
+
+def build_leftout(path: Path, today: date | None = None) -> None:
+    """Issue #47: `features` with one account hidden everywhere and another left out of Budgets and the Transactions list."""
+    from hermes_finance import visibility
+    build_features(path, today)
+    conn = db.connect(path)
+    visibility.change(conn, hide=[HIDDEN], leave_out={s: [LEFT_OUT] for s in LEFT_OUT_OF})
     conn.close()
 
 
 BUILDERS = {"full": build_full, "nocaps": build_nocaps, "empty": build_empty, "history-empty": build_history_empty,
-            "onepoint": build_onepoint, "features": build_features, "signin": build_signin,
+            "onepoint": build_onepoint, "features": build_features, "leftout": build_leftout, "signin": build_signin,
             "signin-setup": build_signin_setup}
 AUTH_KINDS = ("signin", "signin-setup")
 
 
-def build(kind: str, path: Path, today: date | None = None, pending: bool = True) -> Path:
+def build(kind: str, path: Path, today: date | None = None, pending: bool = True, synced_loans: bool = True) -> Path:
+    today = today or date.today()
     if kind == "full":   # the gate's pending connection (issue #41) is left out by callers that need a synced scene
         build_full(path, today, pending=pending)
+    elif kind == "features":
+        build_features(path, today, synced_loans=synced_loans)
     else:
         BUILDERS[kind](path, today)
     # The layout plan includes rule suggestions. Seed actual user-filed charges that produce one through the
@@ -580,7 +636,7 @@ def build(kind: str, path: Path, today: date | None = None, pending: bool = True
         from hermes_finance import classify, rulebook
         conn = db.connect(path)
         try:
-            day = (today or date.today()).isoformat()
+            day = today.isoformat()
             for i in range(rulebook.MIN_TIMES):
                 tid = f'gate_rule_suggestion_{i}'
                 with conn:
@@ -588,6 +644,8 @@ def build(kind: str, path: Path, today: date | None = None, pending: bool = True
                          1.25, demo_data.PFC['shopping'])
                 classify.set_category(conn, tid, 'Other Shopping')
             assert rulebook.suggestions(conn), 'rules-suggestions must be reachable on this fixture'
+            if kind == "full":
+                add_forecast_inflows(conn, today)
         finally:
             conn.close()
     return path

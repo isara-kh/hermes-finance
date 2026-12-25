@@ -282,6 +282,14 @@
   }
   const thisMonth = () => todayISO().slice(0, 7);
 
+  // A stored UTC timestamp as the local date it happened on, like insights.local_day: its first 10 characters are the
+  // UTC date, which is already tomorrow on a US evening. A plain date stays as it is.
+  function localDay(ts) {
+    const d = new Date(ts);
+    if (ts.length <= 10 || Number.isNaN(d.getTime())) return ts.slice(0, 10);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
   function addMonths(m, n) {
     const k = Number(m.slice(0, 4)) * 12 + Number(m.slice(5, 7)) - 1 + n;
     return `${Math.floor(k / 12)}-${pad((k % 12) + 1)}`;
@@ -503,12 +511,12 @@
   // A bank's avatar: its logo on a light round chip, or its initials on its colour. `status` adds the dot.
   function ia(inst, size = '', status, id, cached) {
     const info = cached || (id && INSTS.byId.get(id)) || INSTS.byName.get(inst) || null;
-    const known = INST[inst];
+    const known = has(INST, inst) ? INST[inst] : null;   // (a bank can be called "constructor")
     const bg = inkable(info && COLOR_RE.test(info.color || '') ? hexRgb(info.color) : known ? hexRgb(known[0]) : hslRgb(hue(inst || '?'), 0.4, 0.4));
     const dot = () => (status ? h('span', {class: `st${status === 'ok' ? '' : ' bad'}`}) : null);
     const bubble = () => h('span', {class: `ia ${size}`, 'aria-hidden': 'true', style: {background: bg}}, known ? known[1] : initials(inst), dot());
     if (!info || !info.logo) return bubble();
-    const img = h('img', {alt: '', decoding: 'async', src: `/api/institutions/${encodeURIComponent(info.institution_id)}/logo?v=${encodeURIComponent(info.v || '0')}`});
+    const img = h('img', {alt: '', decoding: 'async', src: info.src || `/api/institutions/${encodeURIComponent(info.institution_id)}/logo?v=${encodeURIComponent(info.v || '0')}`});
     const chip = h('span', {class: `ia logo ${size}`, 'aria-hidden': 'true'}, img, dot());
     img.addEventListener('error', () => chip.replaceWith(bubble()));
     return chip;
@@ -666,6 +674,8 @@
     signedOut(r, j);
     if (!r.ok) {
       const err = new Error(j.error || `${r.status} ${r.statusText}`);
+      err.code = j.code;
+      err.status = r.status;
       err.field = j.field;  // (TASK-21: the Track as a bill preview shows it under its field)
       throw err;
     }
@@ -690,6 +700,7 @@
       err.attempt_id = j.attempt_id;               // (issue #41: the one question a Connect anyway answers)
       err.attempt_token = j.attempt_token;         // (its one-use token: never stored by the page)
       err.pending_item_id = j.pending_item_id;     // (that question's Item, already stored but not counted)
+      err.attempt = j.attempt;          // (issue #61: the European bank already being connected, to cancel it)
       err.status = r.status;            // (TASK-22f: 409 a sync already running, 403 refresh off)
       throw err;
     }
@@ -710,6 +721,7 @@
   // addOptions: rows pushed onto the Add account chooser; addSteps: its extra steps by name.
   const HOOKS = {tiles: () => [], txTags: () => null, txCat: () => null, budgetLabel: () => null, budgetExtra: () => null,
     budgetNote: () => null,
+    leftNote: () => null,   // #47 (accounttotals.js): "2 accounts left out", the last line under a page's figure
     budgetsBody: () => [],  // polish P2A (budgets.js): the Budgets page under the summary
     capEditorExtra: () => null, acctRow: () => null, investRow: () => null, bankRow: () => null, addOptions: [], addSteps: {},
     billSheet: () => {},    // TASK-21 (bills.js): a Recurring row opens its bill sheet
@@ -864,7 +876,7 @@
     return !g.custom.count ? 'off' : g.custom.count < g.count ? 'part' : 'on';
   }
   const notCounted = () => tag('Not counted', 'nct', 'Not counted in the Custom net worth');  // shown in Custom only
-  const notCountedPolicy = () => tag('Not counted', 'nct', 'Not counted: excluded by the account policy');
+  const notCountedPolicy = () => tag('Not counted', 'nct', 'Not counted: left out in Settings, Accounts in totals');
   const manualCountedTag = (m) => m.excluded ? notCountedPolicy() : leftOut(manualNwId(m.id)) ? notCounted() : null;
   function ownOwe(w) {  // the Own / Owe bar's two parts (negative assets show no green)
     const own = Math.max(w.assets, 0);
@@ -1356,6 +1368,15 @@
     // a chart is built before its canvas is on the page, so its first draw is a resize (never animated): once it's
     // attached, put it back at the baseline and grow it in
     if (S.animate) requestAnimationFrame(() => { if (S.charts.includes(c) && c.canvas && c.canvas.isConnected) { c.reset(); c.update(); } });
+    // the browser's GPU process restarted: the canvas comes back empty and unscaled, and Chart.js doesn't look. Its next
+    // draw would be half size on a 2x screen, so put the scale back and draw the chart as it stood
+    canvas.addEventListener('contextrestored', () => {
+      if (!S.charts.includes(c)) return;
+      const ratio = c.currentDevicePixelRatio;
+      c.ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      c.stop();
+      c.update('none');
+    });
     return c;
   }
 
@@ -2291,7 +2312,7 @@
     modal('These accounts may already be connected', h('div', {},
       h('p', {}, `These accounts may already be connected through ${label}. If this is a different login (e.g. a joint account), connect it anyway; otherwise use Reconnect.`),
       h('p', {class: 'nc warn'}, 'Continuing can count shared accounts twice in your totals.'),
-      overlaps.length ? h('ul', {class: 'mut'}, overlaps.map((a) => h('li', {}, `${a.name} ••${a.mask}`))) : null),
+      overlaps.length ? h('ul', {class: 'mut'}, overlaps.map((a) => h('li', {}, a.mask ? `${a.name} ••${a.mask}` : a.name))) : null),
       [{label: 'Connect anyway', primary: true, onclick: () => { closeModal(); again(); }},
         {label: 'Cancel', onclick: () => { closeModal(); declineIt(); }}]);
   }
@@ -2386,8 +2407,9 @@
   }
 
   async function reconnect(itemId) {
-    if (S.accounts?.items.some((item) => item.item_id === itemId && item.provider === 'enablebanking')) {
-      show('Renew consent with finance enablebanking connect, then sync again.', 'info');
+    const european = S.accounts?.items.find((item) => item.item_id === itemId && item.provider === 'enablebanking');
+    if (european) {
+      HF.renewBank(european);
       return;
     }
     try {
@@ -2493,10 +2515,10 @@
       openSheet([h('div', {class: 'shd'}, h('h2', {id: 'sheet-title'}, 'Add account'), closeBtn()),
         h('div', {class: 'opts'},
           'noPlaid' in document.body.dataset ? null
-            : opt('link', RGB.acc, 'Link a bank or card', 'Choose Plaid or SimpleFIN', () => openAdd('choose')),
+            : opt('link', RGB.acc, 'Link a bank or card', 'Choose how to connect it', () => openAdd('choose')),
           opt('house', RGB.purple, 'Add a property', "Track your home's value", () => openAdd('form:property')),
           opt('car', RGB.cyan, 'Add a vehicle', "Track your car's value", () => openAdd('form:car')),
-          opt('pencil', RGB.warn, 'Add manually', "Loans, cards and accounts Plaid can't reach", () => openAdd('manual')),
+          opt('pencil', RGB.warn, 'Add manually', "Loans, cards and accounts you can't link", () => openAdd('manual')),
           HOOKS.addOptions.map((f) => f()))]);
     } else if (step === 'choose') {
       // Both cards are the same four rows (head, strengths, drawbacks, button), so a grid with subgrid lines the
@@ -2512,7 +2534,7 @@
           'aria-describedby': off ? 'way-full-note' : null}, `Continue with ${title.name}`));
       openSheet([
         h('div', {class: 'shd'}, backBtn(() => openAdd('home')), h('h2', {id: 'sheet-title'}, 'Link a bank or card'), closeBtn()),
-        h('p', {}, 'Pick how this bank connects. You can use both.'),
+        h('p', {}, 'Pick how this bank connects. You can use more than one.'),
         full ? h('div', {class: 'way-full', id: 'way-full-note', role: 'status'}, icon('alert'),
           h('span', {}, "Plaid is full. SimpleFIN doesn't use a Plaid connection.")) : null,
         h('div', {class: 'ways'}, way({kind: 'plaid', name: 'Plaid'}, 'Sign in at your bank in a Plaid window',
@@ -2522,7 +2544,7 @@
           way({kind: 'simplefin', name: 'SimpleFIN'}, 'Paste a setup token from SimpleFIN Bridge',
             ['No Plaid connection or keys needed', 'Read-only, through your Bridge account', 'Accounts already on Plaid are skipped'],
             ['Bridge is a paid service', '24 requests a day, shared with Sync now', 'You confirm each account type once'],
-            () => openAdd('simplefin')))], {cls: 'wide'});
+            () => openAdd('simplefin'))), HF.bankInEurope()], {cls: 'wide'});
     } else if (step === 'plaid') {
       // The sheet shows the banks already connected before Plaid opens: each asks Reconnect (update mode) or "Add a
       // different login" (issue #41: a second login is its own connection). A pending Item is left out: it has no
@@ -2602,7 +2624,89 @@
     return {n, month: addMonths(firstMonth, n - 1), method: apr ? 'amortized' : 'simple'};
   }
 
-  function field(f, value, kind) {
+  // The loan a car / home is financed by, as one value: "manual:3" (linked_loan_id), "synced:<account_id>"
+  // (linked_account_id), or "" for none. An asset has at most one.
+  const loanKey = (m) => (!m ? '' : m.linked_account_id ? `synced:${m.linked_account_id}` : m.linked_loan_id ? `manual:${m.linked_loan_id}` : '');
+  const loanLink = (key) => (key.startsWith('synced:') ? {linked_account_id: key.slice(7)}
+    : key ? {linked_loan_id: Number(key.slice(7))} : {linked_loan_id: null, linked_account_id: null});
+
+  // The loan picker (issue #67): the loans the banks sync, then the ones typed in by hand (/api/accounts loan_options).
+  function loanField(f, id, eid, lab, err, value, existing) {
+    const loans = ((S.accounts && S.accounts.loan_options) || []).map((l) => ({...l, key: `${l.synced ? 'synced' : 'manual'}:${l.id}`}));
+    const heldBy = {};   // a loan has one car / home: picking one that is linked elsewhere moves it here (api.py)
+    for (const m of (S.accounts && S.accounts.manual) || []) {
+      if (loanKey(m) && !(existing && m.id === existing.id)) heldBy[loanKey(m)] = acctName(m.name);
+    }
+    const nameOf = (l) => acctName(l.name) || 'Loan';
+    const bankOf = (l) => instShort(l.institution);   // two banks can use the same name for a loan
+    const titled = (name, bank) => (bank ? `${name} · ${bank}` : name);
+    const figures = (l) => `${l.mask ? ` ••${l.mask}` : ''} · ${l.balance == null ? 'no balance yet' : moneyIn(l.currency, l.balance, true)}`;
+    const held = (l) => (heldBy[l.key] ? ` · linked to ${heldBy[l.key]}` : '');
+    const option = (l) => h('option', {value: l.key, selected: value === l.key}, titled(nameOf(l), bankOf(l)) + figures(l) + held(l));
+    const group = (label, list) => (list.length ? h('optgroup', {label}, list.map(option)) : null);
+    // Its bank is disconnected or stopped sharing it: the link stays (it works again when the loan is back) until another
+    // choice is saved. A hidden loan (#47): only that it's one. Its link stays the same way
+    const hiddenLoan = Boolean(value && existing && existing.loan_hidden);
+    const away = !hiddenLoan && value.startsWith('synced:') && !loans.some((l) => l.key === value);
+    const sel = h('select', {id, name: f.key, 'aria-describedby': `${eid} h-${f.key}`}, h('option', {value: ''}, 'None'),
+      hiddenLoan ? h('option', {value, selected: true}, 'A hidden account') : null,
+      away ? h('option', {value, selected: true}, "A synced loan that isn't available now") : null,
+      group('Synced from your banks', loans.filter((l) => l.synced)), group('Added by you', loans.filter((l) => !l.synced)));
+    const hint = h('div', {class: 'hint', id: `h-${f.key}`});
+    const wrap = h('div', {class: `fld${f.half ? ' h' : ''}`, dataset: {key: f.key}}, h('label', {for: id}, lab),
+      h('div', {class: 'inp sel'}, sel), err, hint);
+    const explain = () => {
+      const l = loans.find((x) => x.key === sel.value);
+      if (hiddenLoan && sel.value === value) {
+        fill(hint, 'It is hidden from totals, so there is no equity to show. The link stays, and works again when you count the account.');
+      } else if (!loans.length && !away && !hiddenLoan) {
+        fill(hint, 'No loans yet. Link the bank that holds it, or ',
+          h('button', {class: 'lnk', type: 'button', onclick: () => wrap.leave('form:loan')}, 'add the loan by hand'), '.');
+      } else if (away && sel.value === value) {
+        fill(hint, "The app can't get this loan from its bank now, so there is no equity to show. The link works again if the loan comes back.");
+      } else {
+        const old = l && l.retained_booked && l.balance != null;   // carried forward: the card shows no equity from it either
+        fill(hint, old ? `Its balance is carried forward${l.booked_as_of ? ` from ${fmtDate(localDay(l.booked_as_of), true)}` : ''}. Equity shows once the balance syncs.`
+          : 'Its balance comes off the value as your equity.',
+          l && l.synced && !old ? ` It updates each time ${instShort(l.institution) || 'your bank'} syncs, so there is nothing to edit here.` : null,
+          l && heldBy[l.key] ? ` Saving moves it here from ${heldBy[l.key]}.` : null);
+      }
+    };
+    // The closed field is one line: the longer of a long name and a long bank ends in "…" there, so the balance after them
+    // is never cut. The list keeps both whole.
+    const cut = (text) => `${text.replace(/…$/, '').slice(0, -1).trimEnd()}…`;
+    const fit = () => {
+      const css = getComputedStyle(sel);
+      const room = sel.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight) - 4;
+      if (room <= 0) return;
+      const pen = document.createElement('canvas').getContext('2d');
+      pen.font = `${css.fontWeight} ${css.fontSize} ${css.fontFamily}`;
+      for (const o of sel.options) {
+        const l = loans.find((x) => x.key === o.value);
+        if (!l) continue;
+        let name = nameOf(l);
+        let bank = bankOf(l);
+        if (o.selected) {
+          while (Math.max(name.length, bank.length) > 4 && pen.measureText(titled(name, bank) + figures(l)).width > room) {
+            if (name.length >= bank.length) name = cut(name);
+            else bank = cut(bank);
+          }
+        }
+        o.textContent = titled(name, bank) + figures(l) + held(l);
+      }
+    };
+    const refit = () => (sel.isConnected ? fit() : window.removeEventListener('resize', refit));
+    requestAnimationFrame(() => { fit(); window.addEventListener('resize', refit); });   // once the sheet is laid out
+    sel.addEventListener('change', () => { explain(); fit(); wrap.dispatchEvent(new Event('input', {bubbles: true})); });
+    explain();
+    wrap.leave = openAdd;   // addForm asks first when something typed would be lost
+    wrap.getValue = () => sel.value;
+    wrap.input = sel;
+    wrap.focusFirst = () => sel.focus();
+    return wrap;
+  }
+
+  function field(f, value, kind, existing) {
     const id = `f-${f.key}`;
     const eid = `e-${f.key}`;
     const lab = [f.label, f.optional ? h('em', {}, '· optional') : null];
@@ -2610,20 +2714,7 @@
     let control;
     let get;
     if (f.render) return f.render(f, value, kind, {id, eid, lab, err});   // an extension's own field (oncard.js)
-    if (f.type === 'loan') {  // a vehicle / property: the manual loan it's financed by (its equity), or none
-      const loans = ((S.accounts && S.accounts.manual) || []).filter((m) => m.kind === 'loan' && !m.archived_at);
-      const sel = h('select', {id, name: f.key, 'aria-describedby': eid},
-        h('option', {value: ''}, loans.length ? 'None' : 'None (add the loan first)'),
-        loans.map((l) => h('option', {value: String(l.id), selected: value === l.id},
-          `${l.name}${l.institution ? ` · ${l.institution}` : ''} · ${moneyIn(l.currency, l.balance, true)} left`)));
-      const wrap = h('div', {class: `fld${f.half ? ' h' : ''}`, dataset: {key: f.key}}, h('label', {for: id}, lab),
-        h('div', {class: 'inp sel'}, sel), err, h('div', {class: 'hint'}, 'Its balance comes off the value as your equity.'));
-      sel.addEventListener('change', () => wrap.dispatchEvent(new Event('input', {bubbles: true})));
-      wrap.getValue = () => sel.value;
-      wrap.input = sel;
-      wrap.focusFirst = () => sel.focus();
-      return wrap;
-    }
+    if (f.type === 'loan') return loanField(f, id, eid, lab, err, value, existing);
     if (f.type === 'currency') {
       const chosen = currencyCode(value) || CUR.code;
       const sel = h('select', {id, name: f.key, 'aria-describedby': eid},
@@ -2715,7 +2806,7 @@
       const c = String(raw || '').trim().toUpperCase();
       return /^[A-Z0-9]{1,12}$/.test(c) ? [c, null] : [null, 'Pick a currency'];
     }
-    if (f.type === 'loan') return [raw ? Number(raw) : null, null];
+    if (f.type === 'loan') return [raw, null];
     const text = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
     if (!text) return f.optional ? [null, null] : [null, `${f.label} is required`];
     if (f.type === 'money') {
@@ -2759,7 +2850,8 @@
     if (!F) return;
     const K = KIND[F.kind];
     const edit = Boolean(existing);
-    const fields = F.f.map((f) => field(f, existing ? existing[f.key] : (f.type === 'currency' ? CUR.code : null), F.kind));
+    const fields = F.f.map((f) => field(f, f.type === 'loan' ? loanKey(existing) : existing ? existing[f.key]
+      : (f.type === 'currency' ? CUR.code : null), F.kind, existing));
     const byKey = Object.fromEntries(F.f.map((f, i) => [f.key, fields[i]]));
     const currencyField = byKey.currency;
     const repaintMoney = () => {
@@ -2797,6 +2889,24 @@
       confirmBox.hidden = false;
       confirmBox.querySelector('button').focus();
     }}, icon('archive'), 'Archive') : null;
+    if (byKey.linked_loan_id) {
+      const typed = () => JSON.stringify(fields.map((x) => String(x.getValue() || '')));
+      const opened = typed();
+      byKey.linked_loan_id.leave = (step) => {
+        if (typed() === opened) {
+          openAdd(step);
+          return;
+        }
+        fill(confirmBox, h('b', {}, 'Leave this form?'), " What you changed here won't be saved.",
+          h('div', {class: 'row'}, h('button', {class: 'btn', type: 'button', onclick: () => openAdd(step)}, 'Leave and add the loan'),
+            h('button', {class: 'btn ghost', type: 'button', onclick: () => {
+              confirmBox.hidden = true;
+              byKey.linked_loan_id.focusFirst();
+            }}, 'Keep editing')));
+        confirmBox.hidden = false;
+        confirmBox.querySelector('button').focus();
+      };
+    }
     const form = h('form', {novalidate: true}, val ? val.box : null,
       h('div', {class: 'flds'}, fields), preview, F.note ? h('div', {class: 'hint', style: {'margin-top': '14px'}}, F.note) : null,
       val ? val.note : null, formErr,
@@ -2813,6 +2923,8 @@
         if (error) {
           markBad(fields[i], error);
           firstBad = firstBad || fields[i];
+        } else if (f.type === 'loan') {
+          if (value !== loanKey(existing)) Object.assign(body, loanLink(value));
         } else if (!edit || !sameValue(f, value, existing[f.key])) {
           body[f.key] = value;  // an edit sends only what changed, so a balance moved by a payment since stays
         }
@@ -2835,7 +2947,7 @@
           est ? ` ${est.ok ? est.message : `No estimate: ${est.message}`}.` : ''], [], {timeout: est && !est.ok ? 9000 : 4500, error: Boolean(est && !est.ok)});
         refresh();
       } catch (err) {
-        const target = err.field && byKey[err.field];
+        const target = err.field && byKey[err.field === 'linked_account_id' ? 'linked_loan_id' : err.field];
         if (target) {
           markBad(target, err.message);
           target.focusFirst();
@@ -2935,7 +3047,7 @@
     if (f.same) return f.same(value, old);   // an extension's own field (oncard.js)
     if (value == null || old == null) return value == null && old == null;
     if (f.type === 'money') return Math.round(value * 100) === Math.round(old * 100);
-    if (f.type === 'pct' || f.type === 'year' || f.type === 'loan') return Number(value) === Number(old);
+    if (f.type === 'pct' || f.type === 'year') return Number(value) === Number(old);
     return String(value) === String(old);
   }
 
@@ -3192,7 +3304,7 @@
       ]},
       options: {interaction: {mode: 'index', intersect: false},
         scales: {x: {grid: {display: false}, border: {display: false}, ticks: {maxTicksLimit: 5, maxRotation: 0}},
-          y: yMoney({ticks: {maxTicksLimit: 4, callback: kf}})},
+          y: yMoney({ticks: {maxTicksLimit: 4, callback: axisMoney}})},
         plugins: {legend: {display: false}, tooltip: {callbacks: {label: (c) => (c.parsed.y == null ? '' : ` ${c.dataset.label}: ${money2(c.parsed.y)}`)}}}},
     });
   }
@@ -3541,11 +3653,10 @@
   const TX_COLS = [['date', 'Date', 'c-date', 'desc'], ['merchant', 'Merchant', 'c-m', 'asc'], ['account', 'Account', 'c-acct', 'asc'],
     ['category', 'Category', 'c-cat', 'asc'], ['amount', 'Amount', 'num', 'desc']];
   const TX_SORTS = TX_COLS.flatMap(([c]) => [`${c}_desc`, `${c}_asc`]);
-  const txParams = (f) => ({q: f.q, category: f.category, group: f.group, uncategorized: f.uncategorized ? '1' : '', bank: f.bank,
-    account: f.account, since: f.since, until: f.until, window: f.window, txmonth: f.txmonth, source: f.source, tag: f.tag,
-    kind: f.kind === 'all' ? '' : f.kind, sort: f.sort === 'date_desc' ? '' : f.sort});
-  const txFiltered = (f) => Boolean(f.q || f.category.length || f.group.length || f.uncategorized || f.bank || f.account.length
-    || f.tag.length || f.kind !== 'all' || f.source);
+  const txParams = (f) => ({q: f.q, category: f.category, group: f.group, uncategorized: f.uncategorized ? '1' : '', bank: f.bank, account: f.account,
+    since: f.since, until: f.until, window: f.window, txmonth: f.txmonth, source: f.source, tag: f.tag, kind: f.kind === 'all' ? '' : f.kind, sort: f.sort === 'date_desc' ? '' : f.sort});
+  const txFiltered = (f) => Boolean(f.q || f.category.length || f.group.length || f.uncategorized || f.bank || f.account.length || f.tag.length
+    || f.kind !== 'all' || f.source);
 
   // Window state lives in the hash. `month` remains the return context for ranges and automatic search.
   const txAutoAll = (f) => Boolean(f.q && !f.since && !f.until && !f.window && !f.txmonth);
@@ -3698,7 +3809,7 @@
       h('p', {class: 'rgnote', hidden: true}),
       h('p', {class: 'rgsummary', hidden: true, 'aria-live': 'polite'}),
       h('table', {class: 'tx'}, h('thead', {}, head), tbody),
-      more);
+      more, h('div', {class: 'txleft'}, HOOKS.leftNote('Transactions')));
     await loadTx(tk, true);
   }
 
@@ -4021,7 +4132,8 @@
         h('div', {class: 'sp'},
           h('h3', {}, h('span', {class: 'hi'}, glyph('target')), h('span', {class: 'ttl'}, 'Suggested budgets')),
           h('div', {class: 'big md v'}, money(total), h('span', {class: 'unit'}, ` a month · ${plural(suggested.length, 'category', 'categories')}`)),
-          h('div', {class: 'sub'}, `Based on what you spent in ${d.suggestions.months.map(monthShort).join(', ')}, rounded up. Nothing changes until you tap Use.`)),
+          h('div', {class: 'sub'}, `Based on what you spent in ${d.suggestions.months.map(monthShort).join(', ')}, rounded up. Nothing changes until you tap Use.`),
+          HOOKS.leftNote('Budgets')),
         h('button', {class: 'cbtn', type: 'button', onclick: () => confirmApplyAll(pending)}, `Use all ${pending.length}`));
     } else {
       const over = b.left < 0;
@@ -4035,7 +4147,8 @@
               : [h('b', {class: b.left > 0 ? 'pos' : ''}, money(b.left)), ' left'],
             !over && b.per_day != null && b.days_left ? ` · about ${money(b.per_day)} a day` : ''),
           h('div', {class: 'sub dim'}, `${money(b.under)} left in ${plural(b.under_count, 'budget')}`,
-            b.over ? [' · ', h('span', {class: 'bad'}, `${money(b.over_amount)} over in ${b.over}`)] : null))) : null;
+            b.over ? [' · ', h('span', {class: 'bad'}, `${money(b.over_amount)} over in ${b.over}`)] : null),
+          HOOKS.leftNote('Budgets'))) : null;
     }
     // polish P2A: the page's body (the grouped Planned / Spent / Left table, the "No budget yet" list and the move banner)
     // is budgets.js's; the summary above and the cap editor / suggestion helpers below stay here.
@@ -4112,7 +4225,7 @@
     const grid = h('div', {class: 'grid'},
       card({cls: 's2', title: 'Bills', icon: 'receipt', rgb: RGB.cyan},
         h('p', {class: 'sub recurring-total'}, `${money2(d.monthly_totals.bill)} a month`),
-        bills.length ? bills.map((r) => row(r)) : empty('bills')),
+        bills.length ? bills.map((r) => row(r)) : empty('bills'), HOOKS.leftNote('Bills')),
       subsCard);
     fill($('page'), card({title: 'Next 30 days', icon: 'calendar', rgb: RGB.acc, extra: small(`${money2(upcomingTotal)} expected`)}, timeline), grid);
     pack(grid);
@@ -4160,7 +4273,7 @@
     const used = credit && a.current && util != null ? Math.round(util * 100) : null;
     const facts = [...payments.map((e) => ({text: `${money2(e.amount)} payment on its way`, dataset: {transit: e.transaction_id}})),
       used != null && !payments.length ? `${used}% of ${money(a.limit)}` : null];
-    const rest = [a.booked_as_of ? `${a.retained_booked ? 'Carried forward · observed' : 'Booked balance observed'} ${fmtDate(a.booked_as_of.slice(0, 10), true)}` : a.retained_booked ? 'Carried forward · date unknown' : null,
+    const rest = [a.booked_as_of ? `${a.retained_booked ? 'Carried forward · observed' : 'Booked balance observed'} ${fmtDate(localDay(a.booked_as_of), true)}` : a.retained_booked ? 'Carried forward · date unknown' : null,
       used != null && payments.length ? `${used}% used` : null, a.mask ? `••${a.mask}` : null,
       credit ? a.current ? util != null ? null : 'Credit card' : 'No balance' : sub].filter(Boolean).join(' · ');
     const row = h('div', {class: 'li acct r2', dataset: {account: a.account_id}}, ia(inst, '', null, instId),
@@ -4362,7 +4475,7 @@
     const worth = card({cls: `s2${nw.history.length >= 2 ? ' grow' : ''}`, title: 'Net worth', icon: 'landmark', rgb: RGB.ok, extra: [nwSeg(), what]},
       h('div', {class: 'herohead'}, big, retained.length ? pill('warn sm', 'clock', `${plural(retained.length, 'booked balance')} carried forward`) : null,
         stale.length ? pill('warn sm', 'clock', `${plural(stale.length, 'balance')} to update`) : null),
-      note, split, ownowe, transit, groups, trend);
+      note, split, ownowe, transit, groups, trend, HOOKS.leftNote('Net worth'));
     let drawn = false;
     nwView('accounts', worth, () => {
       const w = worthOf(nw);
@@ -4450,14 +4563,14 @@
     if (foreign.length) {
       const totals = {};
       for (const a of foreign) if (a.signed != null) totals[a.currency] = (totals[a.currency] || 0) + (a.signed || 0);
-      const rows = foreign.map((a) => h('div', {class: 'account-entry'}, h('div', {class: 'li acct r2'},
+      const rows = foreign.map((a) => h('div', {class: 'account-entry'}, h('div', {class: 'li acct r2', dataset: {account: a.id}},
         ia(a.institution || a.name, 's'),
         h('span', {class: 'grow'}, h('b', {class: 'nmrow'},
           h('span', {class: 'nm', title: a.name || ''}, acctName(a.name) || 'Account'),
           h('span', {class: 'tag'}, a.currency)),
           h('span', {class: 'meta2'}, h('span', {class: 'mt'},
             [a.mask ? `••${a.mask}` : null, a.subtype, a.institution,
-              a.retained_booked ? `Carried forward · ${a.booked_as_of ? fmtDate(a.booked_as_of.slice(0, 10), true) : 'date unknown'}` : null].filter(Boolean).join(' · ')))),
+              a.retained_booked ? `Carried forward · ${a.booked_as_of ? fmtDate(localDay(a.booked_as_of), true) : 'date unknown'}` : null].filter(Boolean).join(' · ')))),
         h('span', {class: 'rt'}, h('span', {class: 'amt v'},
           a.balance == null ? '—' : moneyIn(a.currency, a.signed == null ? a.balance : a.signed, true))))));
       const sec = card({cls: 'acctgrp', title: 'Other currencies', icon: 'globe', rgb: '155,162,182',
@@ -4472,6 +4585,19 @@
     later.forEach((fn) => fn());
     pack(grid);
     pack(grid2);
+    if (S.showAccount) showAccount(S.showAccount);
+  }
+
+  // "See it on Accounts" (a synced loan's card): bring that account's row into view, its group unfolded
+  function showAccount(id) {
+    S.showAccount = null;
+    const row = [...document.querySelectorAll('#page .acctgrp [data-account]')].find((x) => x.dataset.account === id);
+    if (!row) return;
+    const shut = row.closest('.acctgrp.shut');
+    if (shut) shut.querySelector('.gfold').click();
+    row.tabIndex = -1;
+    row.focus({preventScroll: true});
+    row.scrollIntoView({block: 'center'});
   }
 
   // ---------- the Custom net worth's sheet (TASK-15) ---------------------------------------------------------------
@@ -4622,7 +4748,7 @@
     const head = h('div', {class: 'nwhead'},
       h('div', {class: 'shd'}, h('h2', {id: 'sheet-title'}, 'Custom net worth'), closeBtn()),
       h('p', {}, 'Switch off what shouldn’t count. Changes save when you close.'),
-      policyExcluded ? h('p', {class: 'nwnote'}, `${plural(policyExcluded, 'account')} excluded by the account policy, so not counted here`) : null,
+      policyExcluded ? h('p', {class: 'nwnote'}, `${plural(policyExcluded, 'account')} left out in Settings, so not counted here`) : null,
       h('div', {class: 'nwprev'}, h('div', {class: 'nwpl'}, h('span', {}, 'Custom'), count), h('div', {'aria-live': 'polite'}, figure), bar, ownowe, transit),
       h('div', {class: 'nwpre'}, h('span', {}, 'Start from'), presets.map(([btn]) => btn)));
     openSheet([head, h('div', {class: 'nwlist'}, sections.length ? sections : msgBox('No accounts yet', ('noPlaid' in document.body.dataset) ? 'Add an account first.' : 'Connect a bank or add an account first.'))],
@@ -4797,23 +4923,53 @@
   function loanCard(d) {
     const title = d.kind === 'vehicle' ? 'Loan & equity' : 'Mortgage & equity';
     const l = d.loan;
+    if (d.loan_hidden) {
+      return card({cls: 'vd-eq', title, icon: 'wallet', rgb: RGB.ok},
+        h('p', {class: 'vd-why'}, 'Its loan is hidden from totals, so there is no equity to show.'),
+        h('div', {class: 'vd-foot'}, h('button', {class: 'lnk', type: 'button', onclick: () => HF.accountTotals.open()}, 'Accounts in totals')));
+    }
     if (!l) {
       return card({title, icon: 'wallet', rgb: RGB.ok}, msgBox('No loan linked', h('span', {}, 'Pick its loan in ',
         h('button', {class: 'lnk', type: 'button', onclick: () => openAdd(`edit:${d.id}`)}, 'Edit'), ' to see your equity.')));
     }
+    const thing = d.kind === 'vehicle' ? 'car' : 'home';
     const share = l.loan_share == null ? 1 : l.loan_share;
-    return card({cls: 'vd-eq', title, icon: 'wallet', rgb: RGB.ok},
-      h('p', {class: 'sub'}, `${l.name}${l.institution ? ` · ${l.institution}` : ''}`),
-      h('div', {class: 'vd-lbl'}, 'Equity (value − loan)'),
-      bigMoney(l.equity, `s${l.equity < 0 ? ' bad' : ''}`, l.equity < 0),
-      h('div', {class: 'vd-bar', role: 'img', 'aria-label': `Loan ${Math.round(share * 100)}% of the value, equity ${Math.round((1 - share) * 100)}%`},
-        h('i', {class: 'ln', style: {width: pct(share)}}), share < 1 ? h('i', {class: 'eq', style: {width: pct(1 - share)}}) : null),
-      h('div', {class: 'vd-legend'}, h('span', {}, h('i', {class: 'ln'}), 'Loan ', h('b', {class: 'v'}, money2(l.balance))),
-        h('span', {}, h('i', {class: 'eq'}), 'Equity ', h('b', {class: 'v'}, money2(l.equity)))),
-      h('dl', {class: 'vd-kv one'}, kv('Payment', l.monthly_payment ? `${money2(l.monthly_payment)}/mo` : '—'),
-        kv('Paid off', l.payoff_month ? monthYear(l.payoff_month) : '—',
-          l.payments_left != null ? `${plural(l.payments_left, 'payment')} left${l.interest_rate ? ` at ${l.interest_rate}% APR` : ''}` : null)),
-      h('div', {class: 'vd-foot'}, h('button', {class: 'lnk', type: 'button', dataset: {loan: String(l.id)}}, 'Loan details')));
+    const bank = instShort(l.institution) || 'The bank';
+    // A bank's monthly payment can include taxes and insurance, and it doesn't say: its payoff date is an estimate.
+    // The note stays on one line: this card sets the height of the one next to it
+    const paysOff = kv('Paid off', l.payoff_month ? monthYear(l.payoff_month) : '—', l.payments_left == null ? null
+      : l.synced ? 'Estimate from the full payment' : `${plural(l.payments_left, 'payment')} left${l.interest_rate ? ` at ${l.interest_rate}% APR` : ''}`);
+    // A synced loan shows only what its bank reports, and one line says what it doesn't. A manual loan keeps its two rows.
+    const rows = [!l.synced || l.monthly_payment ? kv('Payment', l.monthly_payment ? `${moneyIn(l.currency, l.monthly_payment, true)}/mo` : '—') : null,
+      l.synced && l.interest_rate != null ? kv('Interest rate', `${l.interest_rate}%`) : null,
+      !l.synced || l.payoff_month ? paysOff : null].filter(Boolean);
+    const waits = (l.balance == null || l.retained_booked) && l.monthly_payment && l.interest_rate != null;   // the payoff comes with the balance
+    const missing = !l.synced || l.payoff_month || waits || l.balance <= 0 && l.balance != null ? null
+      : l.monthly_payment ? 'payoff date' : 'payment or payoff date';
+    // No equity without a current balance, or across currencies (nothing is converted): say which
+    const foreign = l.balance != null && l.currency !== d.currency;
+    const why = l.equity != null ? null : foreign ? `The loan is in ${l.currency} and the ${thing} is in ${d.currency}, so equity can't be worked out.`
+      : 'Equity shows once the balance syncs.';
+    const owed = l.balance == null ? null
+      : h('span', {}, h('i', {class: 'ln'}), 'Loan ', h('b', {class: 'v'}, moneyIn(l.currency, l.balance, true)));
+    const carried = l.balance == null || !l.retained_booked ? null
+      : h('span', {class: 'vd-carried'}, l.booked_as_of ? `Carried forward · observed ${fmtDate(localDay(l.booked_as_of), true)}` : 'Carried forward · date unknown');
+    return card({cls: 'vd-eq', title, icon: 'wallet', rgb: RGB.ok,
+      help: l.synced ? tag('Synced', 'sf', 'Its balance comes from your bank') : null},
+      h('p', {class: 'sub'}, `${acctName(l.name)}${l.institution ? ` · ${instShort(l.institution)}` : ''}`),
+      why ? [h('p', {class: 'vd-why'}, why), owed ? h('div', {class: 'vd-legend'}, owed, carried) : null] : [
+        h('div', {class: 'vd-lbl'}, 'Equity (value − loan)'),
+        d.currency === CUR.code ? bigMoney(l.equity, `s${l.equity < 0 ? ' bad' : ''}`, l.equity < 0)
+          : h('div', {class: `big v s${l.equity < 0 ? ' bad' : ''}`}, moneyIn(d.currency, l.equity, true)),
+        h('div', {class: 'vd-bar', role: 'img', 'aria-label': `Loan ${Math.round(share * 100)}% of the value, equity ${Math.round((1 - share) * 100)}%`},
+          h('i', {class: 'ln', style: {width: pct(share)}}), share < 1 ? h('i', {class: 'eq', style: {width: pct(1 - share)}}) : null),
+        h('div', {class: 'vd-legend'}, owed,
+          h('span', {}, h('i', {class: 'eq'}), 'Equity ', h('b', {class: 'v'}, moneyIn(d.currency, l.equity, true))))],
+      rows.length ? h('dl', {class: 'vd-kv one'}, rows) : null,
+      missing ? h('p', {class: 'vd-unsaid'}, `${bank} doesn't share the ${missing} for this loan.`) : null,
+      l.synced && l.excluded ? null : h('div', {class: 'vd-foot'}, l.synced   // left out of the totals: Accounts has no row for it
+        ? h('a', {class: 'lnk', href: '#/accounts', onclick: () => { S.showAccount = l.id; }}, 'See it on Accounts')
+        : h('button', {class: 'lnk', type: 'button', dataset: {loan: String(l.id)}}, 'Loan details')));
   }
 
   function historyCard(d, later) {
@@ -4862,7 +5018,7 @@
   function detailsCard(d) {
     const t = d.details;
     const edit = () => h('button', {class: 'lnk', type: 'button', onclick: () => openAdd(`edit:${d.id}`)}, 'Edit');
-    const loan = d.loan ? `${d.loan.name}${d.loan.institution ? ` · ${d.loan.institution}` : ''}` : 'None linked';
+    const loan = d.loan ? `${d.loan.name}${d.loan.institution ? ` · ${d.loan.institution}` : ''}` : d.loan_hidden ? 'A hidden account' : 'None linked';
     const schedule = kv('Estimates', t.enabled ? `${t.provider_label}, monthly` : `${t.provider_label} is off`,
       t.next_check ? `next check ${fmtDate(t.next_check)}` : t.refresh_note ? isoDays(t.refresh_note) : null);
     let rows;
@@ -4995,7 +5151,8 @@
       d.prices_as_of ? `prices as of ${fmtDate(d.prices_as_of)}` : null, updated ? `updated ${ago(updated)}` : null].filter(Boolean).join(' · ');
     return card({cls: 's2 grow'}, h('div', {class: 'hdrow'}, h('h3', {}, h('span', {class: 'hi'}, glyph('linechart')),
       h('span', {class: 'ttl'}, 'Total investments')), seg),
-    h('div', {class: 'herohead'}, bigMoney(d.total), chipSlot), h('div', {class: 'sub'}, d.accounts.length ? sub : 'No investment accounts yet'), area);
+    h('div', {class: 'herohead'}, bigMoney(d.total), chipSlot), h('div', {class: 'sub'}, d.accounts.length ? sub : 'No investment accounts yet'),
+      area, HOOKS.leftNote('Investments & debt'));
   }
 
   // A share of the total, one decimal, signed: "−0.7%" for a negative residual (TASK-22f: it was left blank, and the
@@ -5140,7 +5297,7 @@
     h('div', {class: 'sub', style: {'margin-bottom': '18px'}}, h('b', {}, money2(d.monthly.total)), ' a month in payments',
       d.monthly.loans ? [' · ', h('b', {}, money2(d.monthly.loans)), ' loans'] : null,
       d.monthly.card_minimums ? [' + ', h('b', {}, money2(d.monthly.card_minimums)), ' card minimums'] : null),
-    h('div', {}, d.groups.map((g) => debtGroup(g, d))), debtStats(d));
+    h('div', {}, d.groups.map((g) => debtGroup(g, d))), debtStats(d), HOOKS.leftNote('Investments & debt'));
     const primary = d.loans.filter((l) => l.manual && !l.paid_off).sort((a, b) => b.balance - a.balance)[0];
     const stack = h('div', {class: 'stack'}, primary ? payoffCard(primary) : card({title: 'Track a loan', icon: 'flag', rgb: RGB.acc},
       ghostRow('plus', RGB.warn, 'Add a loan', 'See its payoff date and matched payments', null, {add: 'form:loan'})), upcomingDebtCard(d));
@@ -5423,10 +5580,10 @@
   const HF = {$, h, add, fill, sv, icon, glyph, has, plural, clamp, sum, money, money2, moneyIn, signed, signedIn, splitMoney, bigMoney, kf, pct,
     CURRENCIES, currencyCode, currencyDigits, currencyPrefix, dayAmount,
     billAmt, usualText, billTag, CHART, catChart, chartBox, destroyCharts,
-    pctOf, pad, asDate, monthName, monthShort, monthLabel, monthYear, todayISO, thisMonth, addMonths, fmtDate, daysFrom, relDay,
+    pctOf, pad, asDate, monthName, monthShort, monthLabel, monthYear, todayISO, thisMonth, localDay, addMonths, fmtDate, daysFrom, relDay,
     daysAgo, ago, syncLabel, hue, CAT_GROUPS, PALETTE, CATI, CATG, catLabel, catColor, rgbOf, RGB, ACC, OK, WARN, BAD, SC, CUR, LOC, CINK, readInk,
     capStatus, avatar, ia, instShort, acctName, nameMask, ibadge, badge, gbadge, GROUP_ICON, ringOf, ring, ringPctOf, budgetRing, hairline, cal, pill, tag, track,
-    api, post, show, PAGES, S, RENDER, BOARDS, HOOKS, TX, KIND, openSheet, closeModal, closeBtn, backBtn, modal, trapFocus,
+    api, post, show, PAGES, S, RENDER, BOARDS, HOOKS, TX, KIND, SUBTYPE, openSheet, closeModal, closeBtn, backBtn, modal, trapFocus,
     help, helpBills, toast, hideToast, card, small, msgBox, emptyNote, ghostRow, skel, skeleton, errorCard, pack, lnk, hashFor, parseHash,
     route, refresh, syncNow, ensureAccounts, ensureCategories, categoriesChanged, loadAccounts, loadCounts, parseAmount, reloadBudgets, updateTx, loadTx,
     txParams, txWindowParams, txFiltered, slotInfo, opt, openAdd, connectBank, notCounted, leftOut, worthOf, customMode, applyCap, capEditor,

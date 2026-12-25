@@ -2,7 +2,7 @@
 
 The reads answer from the local hermes-finance database, opened read-only, with exactly the numbers of
 `finance <command> --json`. The writes (finance_set_category, finance_add_rule, finance_set_cap, finance_track_bill and
-v23's finance_create_category / finance_update_category / finance_delete_category) go through Hermes's human approval gate: a pre_tool_call hook asks for approval with the change in
+v23's finance_create_category / finance_update_category / finance_delete_category, and finance_set_account_visibility) go through Hermes's human approval gate: a pre_tool_call hook asks for approval with the change in
 plain words, and the tool only runs once it is approved (a call that can't be done is blocked with the reason, without
 asking). TASK-22's finance_sync runs without asking, except a refresh (ask the banks for fresh data) on a paid Plaid
 plan, which Plaid bills: the hook asks for that one too.
@@ -37,6 +37,7 @@ import importlib
 import json
 import logging
 import os
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -104,6 +105,10 @@ UNATTENDED_BLOCK = ("{tool} isn't available here: there is nobody here to approv
                     "changed; the owner can make it in the finance app (a proposed change there waits for their OK).")
 # Hermes's own list (tools/approval.py _UNATTENDED_APPROVAL_PLATFORMS), used when that module can't be read
 UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
+# Hermes files a "session" or "always" answer under the request's rule_key (else the tool's name). A new key each time
+# keeps it to the one change on the card: a yes to hiding an account never lets an agent count one again unasked.
+ASK_EACH_TIME = frozenset({"finance_set_account_visibility"})
+MAX_ASKED = 50
 
 
 def _session_env(name: str) -> str:
@@ -147,6 +152,7 @@ class _Finance:
         self.ctx = ctx
         self.tooldefs = tooldefs
         self.credentials = credentials   # False: the app can't take its keys from Hermes, so finance_sync is refused
+        self.asked: dict[str, Any] = {}  # {an ASK_EACH_TIME call: the arguments its card was written from}
 
     def old_app(self, tool_name: str) -> str | None:
         """The refusal for a keyed tool (finance_sync) when the app is too old to take its keys from Hermes, else None."""
@@ -161,6 +167,11 @@ class _Finance:
         from hermes_finance import config
         return config.db_path()
 
+    @staticmethod
+    def _call(name: str, args: dict | None) -> str:
+        """The same call in the hook and in the handler: Hermes gives the handler no call id."""
+        return f"{name} {json.dumps(args or {}, sort_keys=True, default=str)}"
+
     def handler(self, name: str):
         t = self.tooldefs
 
@@ -170,6 +181,7 @@ class _Finance:
                 return t.render({"error": refused})
             try:
                 if name in t.WRITES:  # reached only after the pre_tool_call hook's approval
+                    args = self.asked.get(self._call(name, args), args)   # the account on the card, not the name; kept, as two can wait
                     payload = t.apply(name, args, self.db_path(), t.today())
                 elif name in t.ACTIONS:  # finance_sync: after the hook's approval when it asked for one
                     payload = t.run_action(name, args, self.db_path(), t.today())
@@ -187,13 +199,14 @@ class _Finance:
 
     def approval(self, tool_name: str = "", args: dict | None = None, task_id: str | None = None,
                  **kwargs: Any) -> dict[str, str] | None:
-        """pre_tool_call: exactly the four writes (and finance_sync's billed refresh) need the user's approval, shown the
-        change in plain words. A call
-        that can't be done (unknown transaction, a rule matching nothing, ...) is blocked with the reason instead.
+        """pre_tool_call: exactly the tools in WRITES (and finance_sync's billed refresh) need the user's approval, shown the
+        change in plain words. A call that can't be done (unknown transaction, a rule matching nothing, ...) is blocked with
+        the reason instead.
         Never raises: Hermes skips a hook that crashes, and the write would then run unasked."""
         t = self.tooldefs
         if tool_name not in t.WRITES and tool_name not in getattr(t, "ACTIONS", ()):
             return None
+        self.asked.pop(self._call(tool_name, args), None)   # an earlier, unanswered card for the same words
         refused = self.old_app(tool_name)
         if refused:
             return {"action": "block", "message": refused}
@@ -205,7 +218,11 @@ class _Finance:
             return blocked
         try:
             if tool_name in t.WRITES:
-                _, summary = t.describe(tool_name, args, self.db_path())
+                checked, summary = t.describe(tool_name, args, self.db_path())
+                if tool_name in ASK_EACH_TIME:
+                    while len(self.asked) >= MAX_ASKED:   # cards nobody approved
+                        self.asked.pop(next(iter(self.asked)), None)
+                    self.asked[self._call(tool_name, args)] = checked
             else:   # finance_sync: only a billed refresh asks (and, where nobody can answer, is blocked)
                 _, summary = t.approval_needed(tool_name, args, self.db_path())
                 if summary is None:
@@ -219,7 +236,10 @@ class _Finance:
             if nobody:
                 return blocked
             summary = f"{tool_name} with {json.dumps(args, default=str)[:500]}"
-        return {"action": "approve", "message": summary}
+        asked = {"action": "approve", "message": summary}
+        if tool_name in ASK_EACH_TIME:
+            asked["rule_key"] = f"{tool_name}:{secrets.token_hex(8)}"
+        return asked
 
 
 def register(ctx: Any) -> None:

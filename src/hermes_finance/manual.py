@@ -35,8 +35,9 @@ import sqlite3
 from datetime import date
 from typing import Any
 
-from . import insights, oncard
-from .db import account_policy_sql, display_currency, now
+from . import enablebanking, insights, oncard, visibility
+from .classify import atomic
+from .db import account_policy_sql, ais_balance_state, ais_unshared, display_currency, now
 
 KINDS = ("bank", "credit_card", "investment", "loan", "vehicle", "property", "other_asset", "other_liability")
 LIABILITY_KINDS = frozenset({"credit_card", "loan", "other_liability"})
@@ -65,8 +66,8 @@ ALLOWED = {
     "loan": {"name", "institution", "subtype", "interest_rate", "original_amount", "balance", "monthly_payment",
              "match_pattern", "balance_as_of"},
     "vehicle": {"name", "vin", "vehicle_make", "vehicle_model", "vehicle_year", "vehicle_trim", "mileage", "zip_code",
-                "vehicle_condition", "linked_loan_id", "balance", "balance_as_of"},
-    "property": {"name", "address", "linked_loan_id", "balance", "balance_as_of"},
+                "vehicle_condition", "linked_loan_id", "linked_account_id", "balance", "balance_as_of"},
+    "property": {"name", "address", "linked_loan_id", "linked_account_id", "balance", "balance_as_of"},
     "other_asset": {"name", "subtype", "balance", "balance_as_of"},
     "other_liability": {"name", "subtype", "balance", "balance_as_of"},
 }
@@ -87,7 +88,7 @@ LABELS = {  # in form order, which is also the order missing fields are reported
     "mileage": "Mileage", "zip_code": "ZIP code", "vehicle_condition": "Condition", "interest_rate": "Interest rate",
     "original_amount": "Original amount", "credit_limit": "Credit limit", "balance": "Current balance",
     "monthly_payment": "Monthly payment", "match_pattern": "Match payments from", "balance_as_of": "Balance date",
-    "linked_loan_id": "Loan", "currency": "Currency",
+    "linked_loan_id": "Loan", "linked_account_id": "Synced loan", "currency": "Currency",
 }
 for _fields in ALLOWED.values():
     _fields.add("currency")
@@ -114,7 +115,7 @@ DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 COLUMNS = ("kind", "name", "institution", "subtype", "balance", "credit_limit", "interest_rate", "original_amount",
            "monthly_payment", "match_pattern", "vehicle_make", "vehicle_model", "vehicle_year", "balance_as_of",
            "vin", "vehicle_trim", "mileage", "mileage_as_of", "zip_code", "address", "vin_decoded", "value_source",
-           "vehicle_condition", "linked_loan_id", "currency")
+           "vehicle_condition", "linked_loan_id", "currency", "linked_account_id")
 MAX_MONTHS = 1200            # payoff projections stop here ("never" at this payment)
 
 
@@ -222,6 +223,10 @@ def _clean(kind: str, field: str, value: Any, today: date) -> Any:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ManualError("Loan must be one of your loans (or none)", field)
         return value
+    if field == "linked_account_id":
+        if not isinstance(value, str) or not value.strip():
+            raise ManualError("Synced loan must be a loan from a connected bank (or none)", field)
+        return value.strip()
     if field == "vehicle_condition":
         if not isinstance(value, str) or value.strip().lower() not in VEHICLE_CONDITIONS:
             raise ManualError(f"Condition must be one of {', '.join(VEHICLE_CONDITIONS)}", field)
@@ -294,6 +299,78 @@ def get(conn: sqlite3.Connection, account_id: Any, include_archived: bool = Fals
 def rows(conn: sqlite3.Connection, include_archived: bool = False) -> list[sqlite3.Row]:
     where = "" if include_archived else "WHERE archived_at IS NULL"
     return conn.execute(f"SELECT * FROM manual_accounts {where} ORDER BY kind, name COLLATE NOCASE, id").fetchall()
+
+
+def synced_loans(conn: sqlite3.Connection, account_id: str | None = None) -> list[dict[str, Any]]:
+    """The loans and mortgages of the connected logins (or just `account_id`): name, bank, balance (None when the bank
+    reports none) and what `liabilities` has for them. Never one the owner hid (#47). One left out only as a SimpleFIN
+    duplicate is still here: a link changes no total. One its bank no longer shares isn't: no sync can refresh it.
+    `retained_booked`: its balance is carried forward from `booked_as_of`, not a current one. That includes a loan whose
+    bank consent has expired, from the deadline on, until a sync after the renewal."""
+    hidden = visibility.hidden(conn)
+    return [x for x in _connected_loans(conn, account_id) if x["id"] not in hidden]
+
+
+def loan_hidden(conn: sqlite3.Connection, row: sqlite3.Row | dict[str, Any]) -> bool:
+    """Whether the loan this car / home is linked to is one the owner hid. The link itself stays, so counting the loan
+    again brings the same equity back. A loan that is gone (bank disconnected, archived) isn't hidden, it's gone."""
+    if row["linked_account_id"]:
+        return _hidden_synced_loan(conn, row["linked_account_id"])
+    if not row["linked_loan_id"] or insights.manual_nw_id(row["linked_loan_id"]) not in visibility.hidden(conn):
+        return False
+    return conn.execute("SELECT 1 FROM manual_accounts WHERE id = ? AND kind = 'loan' AND archived_at IS NULL",
+                        (row["linked_loan_id"],)).fetchone() is not None
+
+
+def _hidden_synced_loan(conn: sqlite3.Connection, account_id: str) -> bool:
+    """Whether this is a hidden loan of a login that is still connected. Hidden wins over what its bank consent says: one
+    the bank stopped sharing is still hidden, on a read-only connection too, which can't tell (ais_unshared)."""
+    return account_id in visibility.hidden(conn) and conn.execute(
+        "SELECT 1 FROM accounts a JOIN items i ON i.item_id = a.item_id "
+        "WHERE a.account_id = ? AND a.type = 'loan' AND i.removed_at IS NULL", (account_id,)).fetchone() is not None
+
+
+def _connected_loans(conn: sqlite3.Connection, account_id: str | None = None) -> list[dict[str, Any]]:
+    """synced_loans(), the hidden ones too."""
+    from . import report  # it imports modules that import this one
+    banks = report.connection_labels(conn)
+    display = display_currency(conn)
+    unshared, observed, expired = ais_unshared(conn), ais_balance_state(conn), enablebanking.expired(conn)
+    out = []
+    for r in conn.execute(
+            """SELECT a.account_id, a.item_id, a.name, a.mask, a.subtype, a.current_balance, a.iso_currency,
+                      l.interest_rate, l.minimum_payment_amount, l.next_payment_due_date
+               FROM accounts a JOIN items i ON i.item_id = a.item_id
+               LEFT JOIN liabilities l ON l.account_id = a.account_id AND l.kind <> 'credit'
+               WHERE i.removed_at IS NULL AND a.type = 'loan' AND (? IS NULL OR a.account_id = ?)
+               GROUP BY a.account_id ORDER BY i.created_at, a.name COLLATE NOCASE, a.account_id""",
+            (account_id, account_id)):
+        if r["account_id"] in unshared:
+            continue
+        seen, due = observed.get(r["account_id"], {}), read_date(r["next_payment_due_date"])
+        lapsed = r["account_id"] in expired and r["current_balance"] is not None
+        out.append({"id": r["account_id"], "name": r["name"], "institution": banks.get(r["item_id"]), "mask": r["mask"],
+                    "subtype": r["subtype"],
+                    "balance": None if r["current_balance"] is None else _r(r["current_balance"]),
+                    "currency": (r["iso_currency"] or "").strip().upper() or display,
+                    "monthly_payment": r["minimum_payment_amount"], "interest_rate": r["interest_rate"],
+                    "next_payment": due.isoformat() if due else None,
+                    "retained_booked": lapsed or seen.get("retained_booked", False),
+                    "booked_as_of": seen.get("booked_as_of")})
+    return out
+
+
+def loan_options(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """What the car / home form's loan picker offers: the active manual loans, then the synced ones, without the hidden
+    ones. `synced` says which field takes the id: linked_loan_id (manual) or linked_account_id (synced). A synced one also
+    says whether its balance is carried forward (synced_loans), so the form doesn't promise equity from it."""
+    hidden = visibility.hidden(conn)
+    display = display_currency(conn)
+    keys = ("id", "name", "institution", "mask", "balance", "currency", "retained_booked", "booked_as_of")
+    mine = [{"id": r["id"], "name": r["name"], "institution": r["institution"], "mask": None, "balance": r["balance"],
+             "currency": (r["currency"] or display).strip().upper(), "synced": False}
+            for r in rows(conn) if r["kind"] == "loan" and insights.manual_nw_id(r["id"]) not in hidden]
+    return mine + [{**{k: x[k] for k in keys}, "synced": True} for x in synced_loans(conn)]
 
 
 def signed(row: sqlite3.Row | dict) -> float:
@@ -509,6 +586,14 @@ def payoff(balance: float, apr: float | None, monthly: float | None, first_payme
     return {"payments_left": n, "payoff_month": insights.add_months(start, n - 1), "method": method}
 
 
+def read_date(text: Any) -> date | None:
+    """A date as a bank sent it. One that can't be read counts as no date."""
+    try:
+        return date.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+
+
 def add_one_month(d: date) -> date:
     return insights._shift_months(d, 1)
 
@@ -534,8 +619,12 @@ def _history_row(conn: sqlite3.Connection, account_id: int, day: str, balance: f
                  (account_id, day, balance))
 
 
-def _check_loan_link(conn: sqlite3.Connection, loan_id: int | None) -> None:
-    """A vehicle / property may only be linked to an active manual loan."""
+HIDDEN_LOAN = "That loan is hidden from your totals: count it again first (Settings, Accounts in totals), or pick another"
+
+
+def _check_loan_link(conn: sqlite3.Connection, loan_id: int | None, kept: int | None = None) -> None:
+    """A vehicle / property may only be linked to an active manual loan, and not newly to a hidden one (`kept`: the link
+    it already has, which hiding never clears)."""
     if loan_id is None:
         return
     r = conn.execute("SELECT kind, archived_at FROM manual_accounts WHERE id = ?", (loan_id,)).fetchone()
@@ -543,14 +632,52 @@ def _check_loan_link(conn: sqlite3.Connection, loan_id: int | None) -> None:
         raise ManualError("Loan must be one of your loans (or none)", "linked_loan_id")
     if r["archived_at"]:
         raise ManualError("That loan is archived: pick an active one (or none)", "linked_loan_id")
+    if loan_id != kept and insights.manual_nw_id(loan_id) in visibility.hidden(conn):
+        raise ManualError(HIDDEN_LOAN, "linked_loan_id")
 
 
-def create(conn: sqlite3.Connection, data: dict[str, Any], today: date, estimate: bool = False) -> dict[str, Any]:
+def _check_synced_link(conn: sqlite3.Connection, account_id: str | None) -> None:
+    """A vehicle / property may only be linked to a synced account of type loan whose connection is still there, and
+    that isn't hidden."""
+    if account_id is None or synced_loans(conn, account_id):
+        return
+    if _hidden_synced_loan(conn, account_id):
+        raise ManualError(HIDDEN_LOAN, "linked_account_id")
+    raise ManualError("Synced loan must be a loan from a connected bank (or none)", "linked_account_id")
+
+
+def _one_loan(clean: dict[str, Any]) -> dict[str, Any]:
+    """An asset has at most one loan. The link fields to write for `clean`: setting one kind of link clears the other,
+    and setting both is an error."""
+    if clean.get("linked_loan_id") is not None and clean.get("linked_account_id") is not None:
+        raise ManualError("Pick one loan: a manual one or a synced one, not both", "linked_account_id")
+    if clean.get("linked_loan_id") is not None:
+        return {"linked_account_id": None}
+    if clean.get("linked_account_id") is not None:
+        return {"linked_loan_id": None}
+    return {}
+
+
+def move_loan(conn: sqlite3.Connection, account_id: int, data: dict[str, Any]) -> None:
+    """The dashboard's loan picker moves a loan: the one picked in `data` for this car / home is unlinked from any other.
+    Runs inside the caller's transaction, so no other connection sees the loan on both or on neither."""
+    row = get(conn, account_id)
+    for col in ("linked_loan_id", "linked_account_id"):
+        if data.get(col) is not None and row[col] is not None:
+            conn.execute(f"UPDATE manual_accounts SET {col} = NULL, updated_at = ? WHERE {col} = ? AND id <> ?",
+                         (now(), row[col], row["id"]))
+
+
+def create(conn: sqlite3.Connection, data: dict[str, Any], today: date, estimate: bool = False,
+           move: bool = False) -> dict[str, Any]:
     """Add a manual account. `estimate` (valuation.create, when the source is on and the lookup inputs are there): a vehicle /
-    property without a value follows its estimate (value_source 'estimate', $0 until the first one arrives)."""
+    property without a value follows its estimate (value_source 'estimate', $0 until the first one arrives). `move`: its
+    loan leaves the car / home that had it (the dashboard; the CLI's --loan and --synced-loan leave other links alone)."""
     on_card, data = oncard.take(data)   # a loan held on a credit card (oncard.py): saved with the account
-    with conn:
+    with atomic(conn):
         account_id = insert(conn, data, today, estimate)
+        if move:
+            move_loan(conn, account_id, data)
         if on_card is not oncard.UNSET:
             oncard.write(conn, get(conn, account_id), on_card)
     return describe(conn, get(conn, account_id), today)
@@ -573,7 +700,9 @@ def insert(conn: sqlite3.Connection, data: dict[str, Any], today: date, estimate
         clean["mileage_as_of"] = today.isoformat()
     if kind == "vehicle" and clean.get("vehicle_condition") is None:
         clean["vehicle_condition"] = DEFAULT_CONDITION
+    clean |= _one_loan(clean)
     _check_loan_link(conn, clean.get("linked_loan_id"))
+    _check_synced_link(conn, clean.get("linked_account_id"))
     values = {c: clean.get(c) for c in COLUMNS}
     values["kind"] = kind
     ts = now()
@@ -585,9 +714,19 @@ def insert(conn: sqlite3.Connection, data: dict[str, Any], today: date, estimate
     return account_id
 
 
-def edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today: date) -> dict[str, Any]:
+def edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today: date, move: bool = False) -> dict[str, Any]:
     """Change the fields in `data` (null clears an optional one). A new balance (or balance date) is a new
-    entered balance, true on `balance_as_of` (default today); a loan's later payments are then re-applied."""
+    entered balance, true on `balance_as_of` (default today); a loan's later payments are then re-applied. `move`: as
+    create()'s. One transaction, reads included: it writes every column back, so an older read could undo another save."""
+    with atomic(conn):
+        saved = _edit(conn, account_id, data, today)
+        if move:
+            move_loan(conn, saved, data)
+    return describe(conn, get(conn, saved), today)
+
+
+def _edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today: date) -> int:
+    """edit()'s checks and writes, inside its transaction. Returns the account's id."""
     row = get(conn, account_id)
     kind = row["kind"]
     if not isinstance(data, dict):
@@ -596,11 +735,15 @@ def edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today:
         raise ManualError("kind can't be changed; archive this one and add a new one", "kind")
     on_card, data = oncard.take(data)   # a loan held on a credit card (oncard.py)
     clean = validate(kind, {k: v for k, v in data.items() if k != "kind"}, today, partial=True)
-    merged = {c: row[c] for c in COLUMNS} | clean
+    merged = {c: row[c] for c in COLUMNS} | clean | _one_loan(clean)
     if on_card is not oncard.UNSET:   # checked before anything is written, against the loan as it will be
         oncard.check(conn, {"id": row["id"], "kind": kind, "currency": merged["currency"]}, on_card)
     if "linked_loan_id" in clean:
-        _check_loan_link(conn, clean["linked_loan_id"])
+        _check_loan_link(conn, clean["linked_loan_id"], kept=row["linked_loan_id"])
+    # The link it already has is kept without a check: a form that sends every field must still save while the bank is
+    # disconnected or the loan hidden, and must not drop a link that works again when it is back.
+    if clean.get("linked_account_id") != row["linked_account_id"]:
+        _check_synced_link(conn, clean.get("linked_account_id"))
     for field in REQUIRED[kind]:
         if merged.get(field) is None:
             raise ManualError(f"{label(field, kind)} is required", field)
@@ -625,18 +768,17 @@ def edit(conn: sqlite3.Connection, account_id: Any, data: dict[str, Any], today:
             merged["balance"] = entered_balance(conn, row)
     elif kind in MATCH_KINDS:
         merged["balance"] = row["balance"]  # the same entered balance; payments are re-applied below
-    with conn:
-        conn.execute(f"UPDATE manual_accounts SET {', '.join(f'{c} = ?' for c in COLUMNS[1:])}, updated_at = ? "
-                     "WHERE id = ?", [merged[c] for c in COLUMNS[1:]] + [now(), row["id"]])
-        if new_base:  # the new entered balance replaces anything recorded after its date
-            conn.execute("DELETE FROM manual_balance_history WHERE manual_account_id = ? AND date > ?",
-                         (row["id"], merged["balance_as_of"]))
-            _history_row(conn, row["id"], merged["balance_as_of"], merged["balance"])
-        if kind in MATCH_KINDS:
-            rebuild_loan(conn, row["id"])
-        if on_card is not oncard.UNSET:
-            oncard.write(conn, {"id": row["id"], "kind": kind, "currency": merged["currency"]}, on_card)
-    return describe(conn, get(conn, row["id"]), today)
+    conn.execute(f"UPDATE manual_accounts SET {', '.join(f'{c} = ?' for c in COLUMNS[1:])}, updated_at = ? "
+                 "WHERE id = ?", [merged[c] for c in COLUMNS[1:]] + [now(), row["id"]])
+    if new_base:  # the new entered balance replaces anything recorded after its date
+        conn.execute("DELETE FROM manual_balance_history WHERE manual_account_id = ? AND date > ?",
+                     (row["id"], merged["balance_as_of"]))
+        _history_row(conn, row["id"], merged["balance_as_of"], merged["balance"])
+    if kind in MATCH_KINDS:
+        rebuild_loan(conn, row["id"])
+    if on_card is not oncard.UNSET:
+        oncard.write(conn, {"id": row["id"], "kind": kind, "currency": merged["currency"]}, on_card)
+    return row["id"]
 
 
 def archive(conn: sqlite3.Connection, account_id: Any, today: date) -> dict[str, Any]:
@@ -956,11 +1098,13 @@ def summary(conn: sqlite3.Connection, today: date, include_archived: bool = Fals
     if any(r["kind"] in VALUE_KINDS for r in all_rows):
         from . import config
         free = config.free_sources(conn=conn)  # read once for the whole list (TASK-18: with the Settings switches)
-    policy = set(insights.excluded_accounts(conn))   # the account policy: kept, and left out of every total
+    policy = set(insights.excluded_accounts(conn, "networth"))   # the account policy: kept, and left out of every total
     links = oncard.status(conn, policy)               # loans held on a credit card: counted in the card
     items = [describe(conn, r, today, free=free, links=links) for r in all_rows]
     for x in items:
         x["excluded"] = insights.manual_nw_id(x["id"]) in policy
+        if x["kind"] in VALUE_KINDS:
+            x["loan_hidden"] = loan_hidden(conn, x)   # the form keeps the link and names nothing (#47)
     live = [x for x in items if not x["archived_at"]]
     counted = [x for x in live if not x["excluded"]]
     display = display_currency(conn)

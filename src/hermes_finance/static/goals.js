@@ -63,7 +63,7 @@
     const rgb = goalRGB(g);
     const color = goalColour(g);
     if (g.excluded_account || g.progress == null) {
-      const reason = g.excluded_account ? 'Its account is excluded by the account policy' : 'Booked balance unknown';
+      const reason = g.excluded_account ? 'Its account is hidden from your totals' : 'Booked balance unknown';
       // The account policy is a reversible read filter, not a deleted account: no ring, no figure, no pace or archive
       // advice. The card still opens the edit sheet.
       const el = h('section', {class: 'card goal', dataset: {goal: String(g.id)}, tabindex: '0', role: 'button',
@@ -188,13 +188,13 @@
         h('div', {class: 'stk', role: 'img', 'aria-label': saves.map((g) => `${g.name} ${money(Math.min(g.progress, g.target))}`).join(', ')},
           saves.map((g) => h('i', {style: {width: `${(Math.min(Math.max(g.progress, 0), g.target) / t.saving_target) * 100}%`, background: goalColour(g)}})))]
         : h('p', {class: 'sub'}, all.some((g) => !g.excluded_account) ? `No savings goals in ${d.currency}.` : all.length
-          ? 'Its account is excluded by the account policy, so the saving total waits until the policy includes it.'
+          ? 'Its account is hidden from your totals, so the saving total waits until it counts again.'
           : 'No Save up goal yet. A target turns a savings account into progress you can see.'),
       h('button', {class: 'ghost-row', type: 'button', dataset: {add: 'goal'}, 'aria-label': 'Add a new goal',
         onclick: () => newGoalSheet('save')},
         ibadge('plus', RGB.acc, 's'),
         h('span', {class: 'grow'}, h('b', {}, 'Add a new goal'), h('span', {}, 'Save up, pay off, or monthly')),
-        icon('chevr')));
+        icon('chevr')), HOOKS.leftNote('Goals'));
   }
 
   async function renderGoals(tk) {
@@ -344,7 +344,7 @@
         const [box, input] = moneyField('Monthly target', null, 'g-target', X.CUR.code);
         inputs.target = input;
         fill(body, h('div', {class: 'flds'}, fld('Save each month', box, {key: 'target', for: 'g-target'})),
-          h('p', {class: 'hint'}, `Income minus spending, the same numbers as the Overview's cash flow. This month so far: ${money2(d.cashflow[d.cashflow.length - 1].net)}.`));
+          h('p', {class: 'hint'}, `Income minus spending, on the accounts Goals counts. This month so far: ${money2(d.cashflow[d.cashflow.length - 1].net)}.`));
         return;
       }
       if (st.kind === 'payoff') {
@@ -568,13 +568,14 @@
     const m = g.monthly;
     const top = g.top;
     const cur = d.cashflow.months[d.cashflow.months.length - 1];  // the month the Overview shows: its income − spending
-    const hero = m ? cur.net : top ? top.progress : cur.net;
-    const ratio = m ? (m.target ? cur.net / m.target : 0) : top ? top.pct / 100 : null;
+    const net = g.net == null ? cur.net : g.net;  // on the accounts Goals counts
+    const hero = m ? net : top ? top.progress : net;
+    const ratio = m ? (m.target ? net / m.target : 0) : top ? top.pct / 100 : null;
     const mon = monthShort(cur.month);
     const bar = ratio != null ? track(ratio, goalColour(m || top || {}),
       m ? `Monthly savings: ${Math.round(ratio * 100)}% of ${money(m.target)}` : `${top.name}: ${Math.floor(top.pct)}%`)
       : h('div', {class: 'track', style: {opacity: '.5'}});
-    const detail = m ? [h('span', {}, `Saved in ${mon} · `, h('b', {}, `${X.ringPctOf(Math.max(cur.net, 0), m.target)}% of ${money(m.target)}`)),
+    const detail = m ? [h('span', {}, `Saved in ${mon} · `, h('b', {}, `${X.ringPctOf(Math.max(net, 0), m.target)}% of ${money(m.target)}`)),
       top ? h('span', {class: 'gtop-goal'}, ibadge(goalIcon(top), goalRGB(top), 'xs'), `${top.name} ${Math.floor(top.pct)}%`) : null]
       : top ? [h('span', {}, h('b', {}, top.name), ` ${Math.floor(top.pct)}% of ${money(top.target)}`)]
         : [h('span', {}, `Saved in ${mon} so far`), h('span', {}, 'No goals yet · set one')];

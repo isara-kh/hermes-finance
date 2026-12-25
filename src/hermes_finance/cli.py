@@ -13,9 +13,9 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from . import ai, api, classify, config, db, enablebanking, insights, logos, manual, photos, reads, redact, report, reports, simplefin, simplefin_sync, syncnow, usage, valuation
+from . import ai, api, classify, config, db, enablebanking, insights, logos, manual, photos, reads, redact, report, reports, simplefin, simplefin_sync, syncnow, usage, valuation, visibility
 from .plaid import PlaidClient
-from .sync import sync_all
+from .sync import PENDING_VERIFICATION, sync_all
 
 log = logging.getLogger("hermes_finance")
 
@@ -24,6 +24,9 @@ EXPORT_COLUMNS = [
     "pending", "account_name", "account_mask", "institution_name", "pfc_primary", "pfc_detailed",
     "transaction_id",
 ]
+
+
+SCHEDULED_HELP = "the daily job's run: its agent reads the output, so nothing about a hidden account is printed"
 
 
 def emit(text: str = "", stream=None) -> None:
@@ -115,10 +118,11 @@ def cmd_serve(args) -> int:
 
 
 def cmd_sync(args) -> int:
+    no_keys = ""
     try:
         client = _client()
-    except config.ConfigError:
-        client = None                     # SimpleFIN alone needs no Plaid keys
+    except config.ConfigError as e:
+        client, no_keys = None, str(e)    # SimpleFIN alone needs no Plaid keys
     conn = db.connect()
     _load_known_tokens(conn)
     # The same journal sweep the dashboard's Sync now runs (syncnow.begin -> link.sweep_journals): it repairs a
@@ -150,7 +154,15 @@ def cmd_sync(args) -> int:
                 log.exception("SimpleFIN sync failed")
                 sf = {"ok": False, "connected": True, "state": "error",
                       "message": f"SimpleFIN sync failed ({type(e).__name__}). Nothing changed."}
+    skipped = 0   # Plaid connections with no keys to sync them: said, and counted as failed
+    if no_keys and provider in (None, "plaid"):
+        skipped = conn.execute("SELECT COUNT(*) FROM items WHERE removed_at IS NULL AND provider = 'plaid' AND status <> ?"
+                               " AND item_id = COALESCE(?, item_id)", (PENDING_VERIFICATION, args.item)).fetchone()[0]
+    unsynced = f"{skipped} Plaid connection{'' if skipped == 1 else 's'} not synced: {no_keys}"
     if not results and not ais and not (sf and sf.get("connected")):
+        if skipped:
+            emit(unsynced)
+            return 1
         emit("No active Items to sync. Connect a bank with `finance serve`.")
         return 0
     if any(r.ok for r in results) and client is not None:
@@ -161,6 +173,7 @@ def cmd_sync(args) -> int:
             log.warning("bank logo retry failed: %s", e)
     try:   # the vendor logos the Add account chooser shows; no connection is needed for them
         logos.ensure_vendor_logos(conn, background=False)
+        logos.retry_bank_logos(conn)
     except Exception as e:  # never fails the sync
         log.warning("vendor logo retry failed: %s", e)
     labels = report.connection_labels(conn)
@@ -172,13 +185,15 @@ def cmd_sync(args) -> int:
         emit(r.summary(labels.get(r.item_id)))
     if sf and sf.get("connected"):
         emit(simplefin_sync.summary_text(sf))
-    total = len(results) + len(ais) + (1 if sf and sf.get("connected") else 0)
+    total = len(results) + len(ais) + skipped + (1 if sf and sf.get("connected") else 0)
     ok = sum(r.ok for r in results) + sum(r["ok"] for r in ais) + (1 if sf and sf.get("connected") and sf.get("ok") else 0)
     emit(f"synced {ok}/{total} item(s)")
     c = syncnow.changes(before, syncnow.balances(conn), results, insights.excluded_accounts(conn),
                             db.display_currency(conn))
     if c["text"]:   # (none when no bank synced)
         emit(syncnow.summary_line(c))   # TASK-22: as the page's toast
+    if skipped:
+        emit(unsynced)   # last, so the weekly report's three-line tail keeps the reason
     if fail:
         emit(" ".join(fail["lines"]))
     if sf and sf.get("connected") and not sf.get("ok"):
@@ -456,11 +471,14 @@ MANUAL_FLAGS = (  # (flag, field, type, help)
                                               "(carfax.com/value's own list; default good)"),
     ("--address", "address", str, "property: street, city, state and ZIP (Redfin values it)"),
     ("--loan", "linked_loan_id", int, "vehicles / property: the id of the manual loan it's financed by (its equity)"),
+    ("--synced-loan", "linked_account_id", str, "vehicles / property: the account_id of the synced loan or mortgage it's "
+                                                "financed by (its equity); takes the place of --loan, and the other way "
+                                                "round"),
     ("--as-of", "balance_as_of", str, "YYYY-MM-DD the balance was true (default: today)"),
 )
 CLEARABLE = ("institution", "subtype", "credit_limit", "interest_rate", "original_amount", "monthly_payment",
              "match_pattern", "vehicle_make", "vehicle_model", "vehicle_year", "vin", "vehicle_trim", "mileage",
-             "zip_code", "address", "vehicle_condition", "linked_loan_id")
+             "zip_code", "address", "vehicle_condition", "linked_loan_id", "linked_account_id")
 
 
 def _on_card_arg(text: str) -> int | str:
@@ -546,6 +564,7 @@ def cmd_manual_list(args) -> int:
     with db.connect() as conn:
         s = manual.summary(conn, date.today(), include_archived=args.archived)
         cur = db.display_currency(conn)
+        synced = manual.synced_loans(conn)
     if args.json:
         emit_json(s)
         return 0
@@ -559,6 +578,11 @@ def cmd_manual_list(args) -> int:
          f"net {report.money(s['net'], currency=cur)}"
          + (f" (loans held on a card, {report.money(held['total'], cents=True, currency=cur)}, are counted in the card)"
             if held.get("count") else ""))
+    if synced and any(m["kind"] in manual.VALUE_KINDS for m in s["accounts"]):
+        emit("synced loans a car or home can be linked to:")
+        for x in synced:
+            owed = "no balance" if x["balance"] is None else report.money(x["balance"], currency=x["currency"])
+            emit(f"  {x['name']} ({x['institution']})  {owed}  --synced-loan {x['id']}")
     return 0
 
 
@@ -636,6 +660,8 @@ def cmd_match_payments(args) -> int:
     with db.connect() as conn:
         if getattr(args, "suggest", False):
             out = manual.suggest_patterns(conn, _today())
+            if args.scheduled:
+                out["suggestions"] = visibility.job_rows(conn, out["suggestions"], "card_id")
             if args.json:
                 emit_json(out)
                 return 0
@@ -652,6 +678,8 @@ def cmd_match_payments(args) -> int:
                  f"(suggestions only, nothing saved)")
             return 0
         out = manual.match_payments(conn, dry_run=args.dry_run, today=_today())
+        if args.scheduled:
+            out |= {k: visibility.job_rows(conn, out[k], "loan_id") for k in ("applied", "unapplied", "not_counted", "skipped")}
     if args.json:
         emit_json(out)
         return 0
@@ -712,10 +740,11 @@ def cmd_revalue(args) -> int:
             emit(f"error: {e}", sys.stderr)
             return 2
         usage_now = usage.report(conn, _today())
+        shown = visibility.job_rows(conn, out["results"], "account_id") if args.scheduled else out["results"]
     if args.json:
-        emit_json({**out, "usage": usage_now})
+        emit_json({**out, "results": shown, "usage": usage_now})
         return 1 if out["failed"] else 0
-    for x in out["results"]:
+    for x in shown:
         emit(f"#{x['account_id']} {x['name']} ({x['provider']}): {x['action'].replace('_', ' ')}: {x['message']}"
              + ("" if x["action"] != "valued" or x.get("applied") else "; kept your value"))
     if not out["results"]:
@@ -965,19 +994,19 @@ def cmd_account_policy(args) -> int:
             return 2
     conn = db.connect()
     try:
-        current = insights.excluded_accounts(conn)
         changed = bool(args.clear or args.import_file or exclude or include)
         if changed:
-            new = [] if args.clear else list(imported if imported is not None else current)
-            new = [x for x in new if x not in include]
-            for x in exclude:
-                if x not in new:
-                    new.append(x)
-            insights.save_excluded_accounts(conn, new)
+            if args.clear or imported is not None:
+                insights.save_excluded_accounts(conn, imported or [])
+            visibility.change(conn, hide=exclude, unhide=include)
         saved = insights.excluded_accounts(conn)
         pol = insights.account_policy_status(conn)
+        kept = [x for x in saved if visibility.state(conn).get(x) == "duplicate"] if args.clear or include else []
     finally:
         conn.close()
+    if kept:   # said on stderr: the output keeps its shape
+        emit(f"note: {len(kept)} duplicate SimpleFIN account{'s stay' if len(kept) != 1 else ' stays'} left out; choose which "
+             "copy counts on the Accounts page", sys.stderr)
     payload = {"excluded_accounts": saved, "unresolved": pol["unresolved"], "count": len(saved),
                "resolved_count": pol["resolved_count"], "coverage": pol["coverage"]}
     if args.json:
@@ -996,6 +1025,59 @@ def cmd_account_policy(args) -> int:
     for x in pol["unresolved"]:
         emit(f"  unresolved: {x}")
     return 0
+
+
+def cmd_accounts(args) -> int:
+    """`finance accounts`: which accounts count, and how many don't (finance_account_visibility's answer)."""
+    return _read(args, lambda conn, today: visibility.agent_payload(conn), visibility.summary_text)
+
+
+def cmd_accounts_visibility(args) -> int:
+    return _read(args, lambda conn, today: visibility.payload(conn), visibility.text)
+
+
+def _accounts_change(args, change) -> int:
+    """finance accounts hide / unhide / exclude / include: all of the accounts named, or none (exit 2). `change`:
+    visibility.change's arguments for their ids."""
+    conn = db.connect()
+    try:
+        found = [visibility.resolve(conn, x) for x in args.account]
+        stuck = [a for a in found if a["state"] == "duplicate"]
+        if stuck:
+            raise visibility.VisibilityError(f"{stuck[0]['name'] or stuck[0]['id']} is a duplicate copy that already doesn't "
+                                             "count; choose which copy counts on the Accounts page")
+        changed = visibility.change(conn, **change([a["id"] for a in found]))
+        payload = {"changed": changed, **visibility.payload(conn)}
+    except visibility.VisibilityError as e:
+        emit(f"error: {e}", sys.stderr)
+        return 2
+    finally:
+        conn.close()
+    if args.json:
+        emit_json(payload)
+    else:
+        emit(("Saved. " if changed else "Nothing to change. ") + visibility.text(payload))
+    return 0
+
+
+def cmd_accounts_hide(args) -> int:
+    return _accounts_change(args, lambda ids: {"hide": ids})
+
+
+def cmd_accounts_unhide(args) -> int:
+    return _accounts_change(args, lambda ids: {"unhide": ids})
+
+
+# finance accounts exclude --from / include --in: the names typed for visibility.SECTIONS
+SECTION_NAMES = {s.replace("_", "-"): s for s in visibility.SECTIONS}
+
+
+def cmd_accounts_exclude(args) -> int:
+    return _accounts_change(args, lambda ids: {"leave_out": {SECTION_NAMES[s]: ids for s in args.sections}})
+
+
+def cmd_accounts_include(args) -> int:
+    return _accounts_change(args, lambda ids: {"count_in": {SECTION_NAMES[s]: ids for s in args.sections or SECTION_NAMES}})
 
 
 def cmd_bills(args) -> int:
@@ -1072,7 +1154,7 @@ def cmd_reports_forecast(args) -> int:
 # --- wiring ------------------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="finance", description="Plaid -> local SQLite budgeting pipeline")
+    p = argparse.ArgumentParser(prog="finance", description="Your banks -> a local SQLite database -> budgets, bills, goals, net worth")
     p.add_argument("-v", "--verbose", action="store_true", help="log progress to stderr")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -1088,7 +1170,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "FINANCE_ALLOWED_USERS; the first start saves them: Settings -> Access & security)")
     s.set_defaults(func=cmd_serve)
 
-    s = sub.add_parser("sync", help="pull transactions, balances, liabilities, holdings (Plaid and SimpleFIN)")
+    s = sub.add_parser("sync", help="pull transactions, balances, liabilities, holdings from every connected bank")
     s.add_argument("--item", help="only this item_id")
     s.add_argument("--scheduled", action="store_true",
                    help="the daily job's run: SimpleFIN's daily request, not one of the six manual syncs")
@@ -1211,10 +1293,44 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="print the JSON described below")
     s.set_defaults(func=cmd_networth_custom)
 
+    s = sub.add_parser("accounts", help="which accounts count in totals; hide one everywhere, or leave it out of a section",
+                       description="Which accounts count. A hidden account leaves every total, report and agent answer. An "
+                                   "excluded one leaves only the sections you name. Both keep syncing and nothing is "
+                                   "deleted. Without a command: the accounts that count, and how many don't.",
+                       epilog="ACCOUNT is an account's last digits, its name, part of its name, or its id. The full net "
+                              "worth leaves out hidden accounts only; its Custom view also leaves out networth-custom.")
+    s.add_argument("--json", action="store_true", help="print the JSON described below")
+    s.set_defaults(func=cmd_accounts)
+    acc = s.add_subparsers(dest="accounts_command", metavar="COMMAND")
+    v = acc.add_parser("visibility", help="every account: counted, left out of some sections, hidden everywhere, or a copy",
+                       description="Every current account with its id, whether it counts, and the sections that leave it "
+                                   "out (read-only).")
+    v.add_argument("--json", action="store_true", help="print JSON")
+    v.set_defaults(func=cmd_accounts_visibility)
+    for name, func, help_ in (("hide", cmd_accounts_hide, "leave accounts out of every total, report and agent answer"),
+                              ("unhide", cmd_accounts_unhide, "count hidden accounts again")):
+        v = acc.add_parser(name, help=help_, description=help_[0].upper() + help_[1:] + ".")
+        v.add_argument("account", nargs="+", metavar="ACCOUNT", help="last digits, a name, part of one, or an id")
+        v.add_argument("--json", action="store_true", help="print the result as JSON")
+        v.set_defaults(func=func)
+    for name, func, flag, help_, more in (
+            ("exclude", cmd_accounts_exclude, "--from", "leave accounts out of chosen sections; they still count in the others",
+             "Reports and the forecast follow spending. networth-custom is the selection `finance networth-custom` changes."),
+            ("include", cmd_accounts_include, "--in", "count accounts in a section again (every section without --in)",
+             "A hidden account stays hidden: use unhide.")):
+        v = acc.add_parser(name, help=help_, description=help_[0].upper() + help_[1:] + ". " + more)
+        v.add_argument("account", nargs="+", metavar="ACCOUNT", help="last digits, a name, part of one, or an id")
+        v.add_argument(flag, dest="sections", nargs="+", choices=list(SECTION_NAMES), metavar="SECTION",
+                       required=name == "exclude", help=", ".join(SECTION_NAMES))
+        v.add_argument("--json", action="store_true", help="print the result as JSON")
+        v.set_defaults(func=func)
+
     s = sub.add_parser("account-policy", help="list or change the accounts left out of every read",
                        description="List or change the account policy: the accounts left out of spending, holdings, "
                                    "net worth and every other read. Stored separately from Custom net worth's selection.",
-                       epilog="An id is a Plaid account_id, or manual:<id>. An id that is not a current account is kept "
+                       epilog="This is the list `finance accounts hide` changes. A SimpleFIN duplicate is listed too, but only "
+                              "your answer on the Accounts page can count it again.\n"
+                              "An id is a Plaid account_id, or manual:<id>. An id that is not a current account is kept "
                               "(a bank can be temporarily removed) and reported as unresolved.",
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     s.add_argument("--exclude", action="append", nargs="+", metavar="ID", help="leave these accounts out (repeatable)")
@@ -1234,6 +1350,7 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--suggest", action="store_true",
                        help="list unpaired card-payment lines that mention a manual card without a pattern, with the "
                             "pattern to use (nothing is saved)")
+        s.add_argument("--scheduled", action="store_true", help=SCHEDULED_HELP)
         s.add_argument("--json", action="store_true")
         s.set_defaults(func=cmd_match_payments)
 
@@ -1253,6 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
                                        "within their caps): the ones due for their monthly lookup, or --account N now")
     s.add_argument("--account", type=int, metavar="N", help="this manual account now (at most once a day)")
     s.add_argument("--dry-run", action="store_true", help="show what would be looked up; call and count nothing")
+    s.add_argument("--scheduled", action="store_true", help=SCHEDULED_HELP)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_revalue)
 
@@ -1490,22 +1608,28 @@ JSON: {today, period: {kind, month, start, end, days}, currency, start, end,
 REPORTS_FORECAST_EPILOG = """The Reports Forecast page's numbers: the next N days of available balance on the chosen cash accounts (checking
 first; savings only when ticked in), using the bank's available balance. Loans, cards and investments are out, and an
 account in another currency is its own line, never added. Bills expected in the window are events (a late bill is one
-charge today, then the cycles in the window); a detected paycheck (three or more deposits on a steady cadence) is only
-listed until the owner adds it (one answer per source, bound to its account and currency). Everyday spending is one
+charge today, then the cycles in the window); a detected paycheck (three or more deposits that fit one pay schedule) is only
+listed until the owner adds it or selects the merchant as a paycheck. One-off planned inflows count on their entered
+date. Forecast income is bound to its account and currency. Everyday spending is one
 daily rate from the last three complete months (fixed bills and recurring charges left out); the two named lines give
 its end balances.
 
 JSON: {today, horizon: {days, start, end}, currency, accounts: [...], opening: {balance, as_of, stale_days, stale,
        accounts: [...]}, everyday: {start, end, days, total, rate, lower, higher, coverage, history_from, excluded},
-       events: [{date, label, kind: bill|subscription|paycheck, amount, category, variable, source, confirmed, overdue}],
+       events: [{date, label, kind: bill|subscription|paycheck|planned_inflow, amount, category, variable, source, confirmed, overdue}],
        paychecks: {detected: [{key, key_label, label, amount, cadence, cadence_label, last_date, next_expected,
-                                anchor_day?, days_until, count, account_id, answer}], included: [...],
+                                anchor_day?, days_until, count, account_id, answer, payday_needs_review?,
+                                previous_amount?, other_next?, paydays?}], included: [...],
                    excluded_by_account: [{key, label, amount, cadence, cadence_label, last_date, account_id,
                                           account_name}], answers_dropped},
        expected: {in, out, net}, lines: {lower, expected, higher: {label, daily, points: [{date, balance}], end,
        lowest}}, available, available_date, lowest: {date, balance}, other_currencies: [{currency, available,
        accounts}], unavailable_accounts: [...], warnings: [...]}
   amounts are signed: money out negative, money in positive. The lines are scenario paths, not a confidence range.
+  payday_needs_review: a payday whose deposit may not have been the paycheck; it is not projected, so plan an inflow if the pay is still due.
+  previous_amount: the pay before the last change, for the first few checks after it.
+  other_next: the next payday on another schedule that fits about as well.
+  paydays: the paydays still to come, from next_expected on; missing when the usual gap between deposits sets the schedule.
   an Add answer on a source whose account is not in the line is listed in excluded_by_account and not drawn; answers past
   the 200-answer cap are counted, not read, in answers_dropped."""
 
@@ -1609,7 +1733,7 @@ MCP_EPILOG = """Serves the finance_* tools over the Model Context Protocol on st
 (Claude Desktop, Cursor, Codex, ...). The same tools as the Hermes plugin and the same numbers as `finance <command>
 --json`: finance_spend, finance_budget_status, finance_transactions, finance_networth, finance_bills, finance_loans,
 finance_holdings, finance_cashflow, finance_reports_spending, finance_reports_cashflow, finance_reports_forecast,
-finance_status, finance_goals, finance_rules, finance_categories. Read-only (the
+finance_status, finance_goals, finance_rules, finance_categories, finance_account_visibility. Read-only (the
 database is opened read-only; never calls Plaid).
 `finance serve` also serves them over streamable HTTP at /mcp, behind its access gate.
 
@@ -1617,8 +1741,8 @@ finance_sync syncs the banks now (Plaid, one sync a minute per bank) and says wh
 first asks the banks for fresh data, only if Settings allows it, and on a paid Plaid plan as a pending action.
 
 The write tools (finance_set_category, finance_add_rule, finance_set_cap, finance_track_bill,
-finance_create_category, finance_update_category, finance_delete_category) are listed only after
-`finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
+finance_create_category, finance_update_category, finance_delete_category,
+finance_set_account_visibility) are listed only after `finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
 decide (Settings -> Connect other agents -> Approve / Decline). Needs the optional extra: uv sync --extra mcp"""
 
 
@@ -1852,6 +1976,8 @@ def cmd_alpaca_sync(args) -> int:
     from . import alpaca
     with db.connect() as conn:
         out = alpaca.sync(conn, _today())
+        if args.scheduled and out["action"] == "saved" and alpaca.ACCOUNT_ID in visibility.hidden(conn):
+            out = {"ok": out["ok"], "action": "saved", "message": "nothing to report" if out["ok"] else "the account isn't active"}
     if args.json:
         emit_json(out)
     else:
@@ -2021,6 +2147,7 @@ def _add_task19_commands(sub) -> None:
     s.add_argument("--json", action="store_true", help="print the JSON described below")
     s.set_defaults(func=cmd_goals)
     s = sub.add_parser("alpaca-sync", help="the Alpaca live account's daily read-only snapshot (needs its key file)")
+    s.add_argument("--scheduled", action="store_true", help=SCHEDULED_HELP)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_alpaca_sync)
 

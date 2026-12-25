@@ -1,8 +1,9 @@
 # AI modes
 
-hermes-finance has 20 agent tools, defined once in `src/hermes_finance/tooldefs.py`: twelve reads, `finance_sync`, and
-seven writes (`finance_set_category`, `finance_add_rule`, `finance_set_cap`, `finance_track_bill`, and the category
-set `finance_create_category`, `finance_update_category`, `finance_delete_category`). Three adapters
+hermes-finance has 25 agent tools, defined once in `src/hermes_finance/tooldefs.py`: sixteen reads, `finance_sync`, and
+eight writes (`finance_set_category`, `finance_add_rule`, `finance_set_cap`, `finance_track_bill`,
+`finance_set_account_visibility`, and the category set `finance_create_category`, `finance_update_category`,
+`finance_delete_category`). Three adapters
 expose them. The [agent tools reference](reference/tools.md) lists every argument.
 
 | | Hermes plugin | MCP server | API key (Ask panel) |
@@ -16,20 +17,26 @@ The dashboard and the `finance` CLI work without any of them.
 
 ## Hermes plugin
 
-Install it with [Getting started](getting-started.md#install-the-hermes-plugin). The plugin registers all 23 tools
+Install it with [Getting started](getting-started.md#install-the-hermes-plugin). The plugin registers all 25 tools
 (toolset `hermes-finance`), a `pre_tool_call` hook, the `hermes-finance:usage` skill, and the `hermes finance`
 command group.
 
 - **Reads** open the database read-only and answer exactly what `finance <command> --json` prints.
 - **Writes** go through Hermes's approval gate. The hook describes the change in plain words (which transaction,
   under which category, and what it's filed under now), and the tool runs only after you approve. A call that can't
-  be done (an unknown transaction, a rule that matches nothing) is blocked with the reason, without asking.
+  be done (an unknown transaction, a rule that matches nothing) is blocked with the reason, without asking. If you
+  answer "session" or "always", Hermes stops asking for that tool. Hiding an account or counting it again is the
+  exception: it asks every time, unless you turned Hermes's approvals off.
 - **`finance_sync`** runs without asking, except `refresh=true` on a paid Plaid plan, which Plaid bills.
 - **Where nobody can answer**, the hook blocks instead of asking. Hermes's `approvals.cron_mode`, `unattended_mode` or
   `single_query_mode` set to `approve` would otherwise turn the request into a yes nobody gave:
-    - in a scheduled job: the four writes and `finance_sync` (the job has already synced);
-    - on an unattended platform (the API server, webhooks) and in a single-query `hermes chat -q` run: the four writes
+    - in a scheduled job: every write and `finance_sync` (the job has already synced);
+    - on an unattended platform (the API server, webhooks) and in a single-query `hermes chat -q` run: every write
       and a billed refresh.
+- **Accounts that don't count.** A hidden account is in no tool's answer, even when asked for by name; an agent is told
+  only how many are hidden. An account left out of some sections is named, with those sections. Start a new chat in
+  Hermes or your MCP client after you hide an account, because the old chat can still hold its numbers
+  ([Accounts in totals](guide.md#accounts-in-totals)).
 - `hermes finance crons status|plan|apply` sets up the daily and weekly reports, only when you run it:
   [Scheduled reports](plugin-crons.md).
 - `hermes finance completion` is the bridge the Ask panel uses when **Settings → AI provider** is **Hermes**: one

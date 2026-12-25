@@ -74,6 +74,8 @@ V27_COLUMNS = {("link_attempts", c): ("TEXT", 0, None) for c in
                 "settled_at", "settled_how")}
 # v28 adds the Link completion key to the same table (nullable TEXT, NULL on every old row)
 V28_COLUMNS = {("link_attempts", "completion"): ("TEXT", 0, None)}
+# v31 (synced loan): one nullable column, NULL on every row (the upgrade links nothing)
+V31_COLUMNS = {("manual_accounts", "linked_account_id"): ("TEXT", 0, None)}
 ADDED_OBJECTS = {"chat": {("table", "rule_deletions"), ("trigger", "trg_classifications_detached_changed")} | V21_OBJECTS,
                  "rules": V21_OBJECTS}
 CHANGED_OBJECTS = {"chat": {("table", "classifications")} | V21_CHANGED,
@@ -97,7 +99,7 @@ V16_FOREIGN_KEYS = {("category_groups", "group_id", "id", "NO ACTION", "NO ACTIO
 V18_OBJECTS = {("table", "group_budgets"), ("table", "group_budget_kept")}
 # and on to 25 (PDF import): pdf_templates, empty; imports is rebuilt so its kind CHECK accepts 'pdf' (same columns)
 V25_OBJECTS = {("table", "pdf_templates")}
-V29_OBJECTS = {("table", "ais_accounts")}
+V29_OBJECTS = {("table", "ais_accounts"), ("table", "ais_sessions"), ("table", "ais_connections")}   # v29 and v32: Enable Banking
 V30_OBJECTS = {("table", "ais_balance_state")}
 V25_CHANGED = {("table", "imports")}
 V16_NEW_ROWS = {"categories": ("name", {name for name, _, _ in db.DEFAULT_CATEGORIES[13:]}),
@@ -353,7 +355,7 @@ def _assert_kept(before: dict, after: dict, lane: str, where: str = "after the u
             assert {c: now[c] for c in row if c not in moved and not (empty_ccy and c == "iso_currency")} == \
                 {c: v for c, v in kept.items() if not (empty_ccy and c == "iso_currency")}, \
                 f"{where}: {table} rowid {rowid}: an original value changed"
-            assert {c: v for c, v in now.items() if c not in row and (table, c) not in V16_COLUMNS | V17_COLUMNS | V23_COLUMNS | V24_COLUMNS} == added, \
+            assert {c: v for c, v in now.items() if c not in row and (table, c) not in V16_COLUMNS | V17_COLUMNS | V23_COLUMNS | V24_COLUMNS | V31_COLUMNS} == added, \
                 f"{where}: {table} rowid {rowid}: the columns 15 adds are not at their defaults"
 
 
@@ -376,7 +378,7 @@ def _assert_converged(conn: sqlite3.Connection, lane: str, before: dict, fresh: 
                                               CHANGED_OBJECTS[lane] | V20_OBJECTS | V22_CHANGED | V25_CHANGED
                                               | V26_CHANGED | {("table", "categories"), ("table", "goals")})
     columns = {**{k: v[:3] for k, v in ADDED_COLUMNS[lane].items()}, **V16_COLUMNS, **V17_COLUMNS, **V22_COLUMNS,
-               **V23_COLUMNS, **V24_COLUMNS, **V26_COLUMNS, **V27_COLUMNS, **V28_COLUMNS}
+               **V23_COLUMNS, **V24_COLUMNS, **V26_COLUMNS, **V27_COLUMNS, **V28_COLUMNS, **V31_COLUMNS}
     for kind, table in (CHANGED_OBJECTS[lane] | V20_OBJECTS | V22_CHANGED | V25_CHANGED
                         | V26_CHANGED | {("table", "categories"), ("table", "goals")}):
         if kind != "table":

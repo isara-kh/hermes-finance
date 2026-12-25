@@ -50,10 +50,13 @@ def gate_db(kind: str):
 
 # --- the same numbers, written again from the tables ---------------------------------------------------------
 
+HIDDEN = "(SELECT j.value FROM settings p, json_each(p.value) j WHERE p.key = 'excluded_accounts')"   # #47: in no total
+
+
 def plaid_sum(conn, types: tuple[str, ...]) -> float:
     q = ",".join("?" * len(types))
     return conn.execute(f"SELECT COALESCE(SUM(a.current_balance), 0) FROM accounts a JOIN items i ON i.item_id = a.item_id "
-                        f"WHERE i.removed_at IS NULL AND a.type IN ({q})", types).fetchone()[0] + (
+                        f"WHERE i.removed_at IS NULL AND a.type IN ({q}) AND a.account_id NOT IN {HIDDEN}", types).fetchone()[0] + (
         alpaca_equity(conn) if "investment" in types else 0.0)
 
 
@@ -66,8 +69,12 @@ def alpaca_equity(conn) -> float:
 def manual_sum(conn, kinds: tuple[str, ...]) -> float:
     """The live manual accounts of these kinds; a loan held on a credit card is in the card's balance, so not again."""
     q = ",".join("?" * len(kinds))
-    return sum(r[1] for r in conn.execute(f"SELECT id, balance FROM manual_accounts WHERE archived_at IS NULL AND kind IN ({q})",
-                                          kinds) if r[0] not in gate_dbs.held_on_card(conn))
+    total = conn.execute(f"SELECT COALESCE(SUM(balance), 0) FROM manual_accounts WHERE archived_at IS NULL AND kind IN ({q}) "
+                        f"AND 'manual:' || id NOT IN {HIDDEN}",
+                        kinds).fetchone()[0]
+    held = gate_dbs.held_on_card(conn)   # a loan held on a card is in the card's balance, so not again
+    return total - conn.execute(f"SELECT COALESCE(SUM(balance), 0) FROM manual_accounts WHERE archived_at IS NULL "
+                                f"AND id IN ({','.join('?' * len(held)) if held else 'NULL'})", tuple(held)).fetchone()[0] if held else total
 
 
 def by_sql(conn) -> dict:

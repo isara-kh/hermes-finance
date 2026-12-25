@@ -73,6 +73,12 @@ def manual_ids(conn) -> dict[str, str]:
 
 # --- the same numbers, written again from the tables ---------------------------------------------------------
 
+def hidden_ids(conn) -> set[str]:
+    """The accounts left out of every total (#47): neither All nor Custom counts them."""
+    row = conn.execute("SELECT value FROM settings WHERE key = 'excluded_accounts'").fetchone()
+    return set(json.loads(row[0])) if row else set()
+
+
 def accounts_by_sql(conn) -> list[tuple[str, str, float, bool]]:
     """(id, group-ish kind, balance, is_asset) of every account net worth counts: connected Plaid accounts of the four
     types, live manual accounts (a loan held on a credit card at 0: it is in the card's balance)."""
@@ -85,7 +91,8 @@ def accounts_by_sql(conn) -> list[tuple[str, str, float, bool]]:
     row = conn.execute("SELECT status, equity FROM alpaca_snapshots WHERE counted = 1 ORDER BY date DESC LIMIT 1").fetchone()
     if row and row[0] == "ACTIVE":  # TASK-19: the Alpaca live account, while ACTIVE
         out.append(("alpaca:live", "investment", row[1], True))
-    return out
+    hidden = hidden_ids(conn)
+    return [x for x in out if x[0] not in hidden]
 
 
 def expected(conn, excluded) -> dict:
@@ -105,6 +112,7 @@ def point(conn, day: str, excluded, custom: bool = True) -> tuple[float, float]:
     an archived one until the local day it was archived. A loan held on a credit card never counts (today's links apply
     to every day)."""
     skip = set(excluded)
+    hidden = hidden_ids(conn)
     held = gate_dbs.held_on_card(conn)
     a = d = 0.0
     for r in conn.execute(
@@ -113,7 +121,7 @@ def point(conn, day: str, excluded, custom: bool = True) -> tuple[float, float]:
                WHERE i.removed_at IS NULL AND a.type IN ('depository', 'investment', 'credit', 'loan')
                  AND s.current IS NOT NULL AND s.date = (SELECT MAX(s2.date) FROM balance_snapshots s2
                    WHERE s2.account_id = s.account_id AND s2.date <= ? AND s2.current IS NOT NULL)""", (day,)):
-        if custom and r[0] in skip:
+        if custom and r[0] in skip or r[0] in hidden:
             continue
         if r[1] in ASSET_TYPES:
             a += r[2]
@@ -122,7 +130,7 @@ def point(conn, day: str, excluded, custom: bool = True) -> tuple[float, float]:
     for m in conn.execute("SELECT id, kind, archived_at FROM manual_accounts").fetchall():
         if m["archived_at"] and (custom or day >= insights.local_day(m["archived_at"])):
             continue
-        if (custom and f"manual:{m['id']}" in skip) or m["id"] in held:
+        if (custom and f"manual:{m['id']}" in skip) or f"manual:{m['id']}" in hidden or m["id"] in held:
             continue
         row = conn.execute("SELECT balance FROM manual_balance_history WHERE manual_account_id = ? AND date <= ? "
                            "ORDER BY date DESC LIMIT 1", (m["id"], day)).fetchone()
@@ -144,15 +152,15 @@ def check(conn, excluded=None) -> dict:
     sel = saved(conn) if excluded is None else list(excluded)
     assert custom3(nw) == expected(conn, sel)
     ids = {i for i, *_ in accounts_by_sql(conn)}
-    assert [x["id"] for x in nw["custom"]["excluded"]] == [a["id"] for a in insights.networth_accounts(conn)
+    assert [x["id"] for x in nw["custom"]["excluded"]] == [a["id"] for a in insights.counted_networth_accounts(conn)
                                                           if a["id"] in set(sel)]
     assert {x["id"] for x in nw["custom"]["excluded"]} == set(sel) & ids
     # Custom's net = the sum of the counted accounts' signed balances
-    signed = {a["id"]: a["signed"] for a in insights.networth_accounts(conn)}
+    signed = {a["id"]: a["signed"] for a in insights.counted_networth_accounts(conn)}
     assert nw["custom"]["net"] == pytest.approx(sum(v for i, v in signed.items() if i not in set(sel)), abs=0.005)
     # each group's custom part, and the groups adding up to Custom's net
     for g in nw["breakdown"]:
-        mine = [a for a in insights.networth_accounts(conn) if a["group"] == g["key"]]
+        mine = [a for a in insights.counted_networth_accounts(conn) if a["group"] == g["key"]]
         assert g["custom"]["count"] == sum(a["id"] not in set(sel) for a in mine)
         held = {f"manual:{i}" for i in gate_dbs.held_on_card(conn)}   # a loan held on a card: in the card's total
         assert g["custom"]["total"] == round(sum(a["balance"] for a in mine if a["id"] not in set(sel) | held), 2)
@@ -175,7 +183,7 @@ def check(conn, excluded=None) -> dict:
 def test_custom_math_on_every_gate_db(data_dir, kind):
     conn = gate_db(kind)
     base = check(conn)                                              # the saved selection (full) or the first one
-    everyone = insights.networth_accounts(conn)
+    everyone = insights.counted_networth_accounts(conn)
     plaid = [a for a in everyone if a["source"] == "plaid"]
     mine = [a for a in everyone if a["source"] == "manual"]
     # a Plaid account left out: Custom moves by exactly its signed balance

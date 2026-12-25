@@ -39,7 +39,8 @@ def _window(conn: sqlite3.Connection, params: dict[str, str], today: date) -> tu
         if month or since or until:
             raise api.ApiError("window can't be combined with month, since or until")
         end = today.isoformat()
-        first = conn.execute("SELECT MIN(v.date) FROM v_transactions v WHERE v.date <= ?", (end,)).fetchone()[0]
+        first = conn.execute(f"SELECT MIN(v.date) FROM v_transactions v WHERE v.date <= ? "
+                             f"AND {insights.counts_sql(conn, 'spending')}", (end,)).fetchone()[0]
         return reads.Period("range", first or end, end), True
     if month is not None and (since or until):
         raise api.ApiError("month can't be combined with since or until")
@@ -113,7 +114,7 @@ def forecast(conn: sqlite3.Connection, params: dict[str, str], today: date) -> d
     else:
         days = api.int_param(params.get("days"), reports.FORECAST_DAYS, 1, reports.MAX_FORECAST_DAYS, "days")
     try:
-        payload = reports.forecast(conn, today, days)
+        payload = reports.forecast(conn, today, days, manage_inflows=True)
     except reports.ReportError as e:
         raise api.ApiError(str(e)) from None
     table = reports.forecast_accounts(conn)
@@ -142,9 +143,17 @@ def activity(conn: sqlite3.Connection, params: dict[str, str], today: date) -> d
             **out}
 
 
+def forecast_inflow_matches(conn: sqlite3.Connection, params: dict[str, str], today: date) -> dict[str, Any]:
+    try:
+        return {"candidates": reports.planned_inflow_candidates(conn, params.get("id", ""), today)}
+    except reports.ReportError as e:
+        raise api.ApiError(str(e), 404) from None
+
+
 GET_ROUTES: dict[str, Callable[[sqlite3.Connection, dict[str, str], date], Any]] = {
     "/api/reports/spending": spending,
     "/api/reports/cashflow": cashflow,
     "/api/reports/forecast": forecast,
+    "/api/reports/forecast/inflow-matches": forecast_inflow_matches,
     "/api/reports/activity": activity,
 }

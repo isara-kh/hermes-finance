@@ -11,14 +11,18 @@ All commands run as `uv run finance <cmd>` in the checkout. From another directo
 
 | command | what it does |
 |---|---|
-| `serve [--port 8765] [--host 127.0.0.1] [--public-url URL] [--allow-user LOGIN]` | The [dashboard](#dashboard): Overview, Transactions, Budgets, Recurring, Accounts, Investments, Loans & debt, Settings, plus **Add account** (link a bank with Plaid, add accounts by hand, or import a CSV / OFX / QFX file), per-Item **Reconnect** and the slot counter. Who may open it is one of three [access modes](#access-modes); it refuses to start when it would be reachable from other devices with no login protecting it. Starts without Plaid keys too (the page opens on first-run setup). |
-| `doctor [--json]` | Every integration (database, Plaid, AI, login, Alpaca, MCP, Carfax, Redfin, photos) and what each is missing, one line each with the README's Configuration section that fixes it. Offline and read-only, never prints a key's value; exits 1 when anything is missing. See [Configuration](configuration.md). |
+| `serve [--port 8765] [--host 127.0.0.1] [--public-url URL] [--allow-user LOGIN]` | The [dashboard](#dashboard): Overview, Transactions, Budgets, Goals, Recurring, Accounts, Investments, Loans & debt, Reports, Settings, plus **Add account** (link a bank with Plaid, SimpleFIN or Enable Banking, add accounts by hand, or import a CSV / OFX / QFX / PDF file), per-bank **Reconnect** and the slot counter. Who may open it is one of three [access modes](#access-modes); it refuses to start when it would be reachable from other devices with no login protecting it. Starts without Plaid keys too (the page opens on first-run setup). |
+| `doctor [--json]` | Every integration (database, Plaid, SimpleFIN, AI, login, Alpaca, Enable Banking, MCP, Carfax, Redfin, photos) and what each is missing, one line each with the README's Configuration section that fixes it. Offline and read-only, never prints a key's value; exits 1 when anything is missing. See [Configuration](configuration.md). |
 | `backup --out PATH` | A consistent copy of the database without any credential (as Settings → Data → Download backup), 0600; `PATH` is a new file or a directory. Safe while the app runs. See [Backup and restore](#backup-and-restore). |
 | `restore PATH [--force]` | Replace the database with a backup: checked first (integrity, schema), the old database moved aside (never deleted; `--force` when it holds data), migrations run, then what to redo. Stop `finance serve` first. See [Backup and restore](#backup-and-restore). |
 | `settings [--json]` | The Settings page's values, read-only: sync time, weekly summary, which alerts are on and where they go, AI mode, MCP, valuations, region, theme, access mode. For the crons. |
-| `access [mode local\|proxy\|builtin \| allow LOGIN \| disallow LOGIN \| reset-login]` | Show or change the [access mode](#access-modes) and the proxy's allowed identities (masked when shown). `reset-login` removes the built-in login and goes back to "This computer only": the way back in when you're locked out. |
+| `access [mode local\|proxy\|builtin \| allow LOGIN \| disallow LOGIN \| peer ADDRESS \| unpeer ADDRESS \| reset-login]` | Show or change the [access mode](#access-modes), the proxy's allowed identities (masked when shown) and the [trusted proxy addresses](security.md#access-modes). `reset-login` removes the built-in login and goes back to "This computer only": the way back in when you're locked out. |
 | `sync [--item ID]` | For every non-removed Plaid Item: `/transactions/sync` from the stored cursor (all pages), `/accounts/get` balances, plus `/liabilities/get` and `/investments/holdings/get` if the Item has those products; SimpleFIN banks and [Enable Banking](enablebanking.md) connections sync in their own passes. Then runs `classify-apply`, and fetches the logo of any held stock/ETF/fund not cached yet (see [Logos](#logos); a failure there never fails the sync). Prints one line per Item, e.g. `Chase: +12 ~3 -1 \| balances ok`. Then prints `synced N/M item(s)`. Exits 1 if any Item or the SimpleFIN or Enable Banking pass failed, so chain the next command with `;`, not `&&`. |
 | `status [--json]` | Items, accounts, balances, last sync, error states, slots used. |
+| `accounts [visibility \| hide \| unhide \| exclude \| include]` | Which accounts count: [Accounts in totals](#accounts-in-totals). Without a command, the accounts that count and how many don't. |
+| `account-policy [--exclude ID...] [--include ID...] [--import FILE] [--clear] [--list] [--json]` | The hidden accounts by id, for scripts (see [Agent read commands](#agent-read-commands)). |
+| `simplefin status [--json]` / `simplefin claim TOKEN` | SimpleFIN's connection state, requests today and duplicates; claim a setup token. See [SimpleFIN setup](simplefin.md). |
+| `enablebanking connect --country CC --bank NAME [--renew ITEM_ID \| --new-connection]` | Connect or renew a European bank. See [European bank setup](enablebanking.md). |
 | `query "<SQL>" [--json]` | Read-only SQL (`mode=ro` + `query_only` + an authorizer that allows only reads). `items.access_token` always reads as NULL. |
 | `export --since YYYY-MM-DD [--csv PATH]` | Transactions from `v_transactions`: JSON to stdout, or CSV to PATH (`-` = stdout). |
 | `classify-apply` | Deterministic: apply `rules`, then Plaid-mapped defaults, to everything not decided by ai/user. |
@@ -28,7 +32,7 @@ All commands run as `uv run finance <cmd>` in the checkout. From another directo
 | `ai-queue [--max-groups N]` | Save a run of transactions that still need an AI look, grouped by merchant (oldest first, default 250 groups), and print it as compact JSON. See [Daily AI classification](#daily-ai-classification). |
 | `ai-apply FILE [--dry-run]` | Apply the AI's decisions for a run: validated, in one SQLite transaction, once per run. Prints the summary JSON. |
 | `manual list [--json] [--archived]` | [Manual accounts](#manual-accounts-and-loans) (what Plaid can't see) with their signed values, freshness and loan progress, plus totals. |
-| `manual add --kind K [--name] [--institution] [--subtype] [--balance] [--credit-limit] [--interest-rate] [--original-amount] [--monthly-payment] [--match-pattern] [--vehicle-make] [--vehicle-model] [--vehicle-year] [--vin] [--vehicle-trim] [--mileage] [--zip] [--condition] [--address] [--loan ID] [--on-card CARD_ID] [--as-of YYYY-MM-DD]` | Add one. `K` is `bank`, `credit_card`, `investment`, `loan`, `vehicle`, `property`, `other_asset` or `other_liability`; each kind takes exactly the fields its dashboard form has. A vehicle's VIN is decoded and it (or a property with an address) gets its first estimate, as on the dashboard (see [Car and property values](#car-and-property-values)); `--loan` links the manual loan it's financed by (its equity); `--on-card` (a loan) the manual credit card it's billed through (see [A loan held on a credit card](#a-loan-held-on-a-credit-card)). |
+| `manual add --kind K [--name] [--institution] [--subtype] [--balance] [--credit-limit] [--interest-rate] [--original-amount] [--monthly-payment] [--match-pattern] [--vehicle-make] [--vehicle-model] [--vehicle-year] [--vin] [--vehicle-trim] [--mileage] [--zip] [--condition] [--address] [--loan ID] [--synced-loan ACCOUNT_ID] [--as-of YYYY-MM-DD] [--on-card CARD_ID]` | Add one. `K` is `bank`, `credit_card`, `investment`, `loan`, `vehicle`, `property`, `other_asset` or `other_liability`; each kind takes exactly the fields its dashboard form has. A vehicle's VIN is decoded and it (or a property with an address) gets its first estimate, as on the dashboard (see [Car and property values](#car-and-property-values)); `--loan` links the manual loan it's financed by (its equity), `--synced-loan` a loan or mortgage from a connected bank (`manual list` shows their ids); setting one clears the other. `--on-card` (a loan) the manual credit card it's billed through (see [A loan held on a credit card](#a-loan-held-on-a-credit-card)). |
 | `manual edit ID [field flags] [--on-card CARD_ID\|none] [--clear FIELD] [--use-estimate]` | Change fields. A new `--balance` (or `--as-of`) is a new entered balance, true on `--as-of` (default today); for a vehicle / property it's "Your value", which wins over the estimate until `--use-estimate`. `--on-card none` unlinks a loan from its card. |
 | `manual archive ID` | Hide it from every total and list (the row and its history are kept). |
 | `match-payments [--dry-run] [--json]` (alias `loan-match`) | For every active loan **and credit card** with a match pattern, apply each new posted bank payment that matches it (`source=auto`) and print what was (or would be) applied, what was skipped and why, and which stored payments the account policy keeps but does not count (`not_counted`, a state line — never a take-back). Never a payment that pairs with a connected card's own payment line; card payments wait until they're 5 days old. Run it after `finance sync`. |
@@ -49,6 +53,10 @@ All commands run as `uv run finance <cmd>` in the checkout. From another directo
 | `loans [--json]` | Read-only: loans with remaining, APR, payment, projected payoff and the last matched payment. |
 | `holdings [--json]` | Read-only: investment accounts and holdings with value and % of the portfolio. |
 | `cashflow [--months 6] [--json]` | Read-only: income vs spending per month. |
+| `goals [--json]` | Read-only: each goal's progress, what's left and its pace, as on the Goals page. |
+| `reports-spending` / `reports-cashflow` / `reports-forecast` `[--json]` | Read-only: the numbers of the Reports pages (see [Reports numbers](#reports-numbers-gross-refunds-net-remaining-forecast)). |
+| `categories [list \| add \| rename \| icon \| hide \| unhide \| move \| delete]` | List or change the spending [categories](#categories). |
+| `rules [list \| suggestions \| delete ID]` | The categorization rules, merchants you could add a rule for, and deleting one. |
 | `mcp` / `mcp status [--json]` / `mcp allow-writes on\|off` | The [MCP server](#agent-tools-hermes-plugin-and-mcp-server) on stdio (the `finance_*` tools, read-only; needs `uv sync --extra mcp`); what it allows, who used it last and the changes waiting; whether MCP clients may ask for changes (each one is only saved as a pending action). |
 
 Bad input to `manual` / `loan-*` exits 2 with a message and writes nothing.
@@ -104,7 +112,8 @@ Settings → Access & security (or `finance access`) picks one:
   computer and forwards requests with the identity in a trusted header (default `Tailscale-User-Login`, a setting).
   Requests for a public URL must carry an allowed identity. This is the Tailnet setup below; an install started with
   `--public-url` becomes this mode on its first start (its `--allow-user` logins seeded into the setting, once). It
-  refuses a non-loopback `--host`: anyone reaching the port directly could send the header.
+  refuses a non-loopback `--host` until you name the proxy's address with `finance access peer ADDRESS`, because anyone
+  reaching the port directly could send the header ([trusted proxies](security.md#access-modes)).
 - **Built-in login**: for public hosting (behind an HTTPS proxy, or bound to another address): a username, a password
   (argon2id) and a required authenticator app (TOTP, RFC 6238), 8 one-time recovery codes, sessions in an
   `HttpOnly; Secure; SameSite=Strict` cookie (idle 8 h, at most 7 days), a CSRF token on every write, and 5 wrong tries
@@ -128,8 +137,8 @@ credential taken out (bank tokens, the login, sessions, MCP tokens), so after a 
 ## Tailnet access
 
 To open the page from your phone or laptop, put Tailscale Serve in front of the local server.
-`finance serve` itself still binds loopback only. It refuses a non-loopback `--host` and tells you
-to use `tailscale serve` instead.
+`finance serve` itself still binds loopback only. With Tailscale Serve on this computer you don't need another
+`--host`, and it refuses one unless a proxy on another machine is [named as a trusted peer](security.md#access-modes).
 
 ```sh
 tailscale serve --bg --https=8765 http://127.0.0.1:8765
@@ -182,33 +191,34 @@ type: on a credit card, a purchase is positive and a card payment is negative. I
 
 | table | contents |
 |---|---|
-| `items` | One row per Item ever exchanged (never deleted). `status` (`active` / `login_required` / `error`), `error_code`, `error_message`, `cursor`, `products` (JSON), `txn_update_status`, `created_at`, `last_sync_at`, `removed_at`. `access_token` is here but hidden from `finance query`. Use `v_items` for a token-free view. |
-| `accounts` | name, official_name, mask, type/subtype, current/available balance, credit_limit, currency. |
+| `items` | One row per bank connection ever made (never deleted). `provider` (`plaid`, `simplefin` or `enablebanking`), `status` (`active` / `login_required` / `error`), `error_code`, `error_message`, `cursor`, `products` (JSON), `txn_update_status`, `created_at`, `last_sync_at`, `removed_at`. `access_token` is here but hidden from `finance query`. Use `v_items` for a token-free view. |
+| `accounts` | name, official_name, mask (NULL when the bank reports no last-4 digits), type/subtype, current/available balance, credit_limit, currency, `conn_id` (SimpleFIN's connection). |
+| `ais_accounts`, `ais_balance_state`, `ais_sessions`, `ais_connections` | Enable Banking: each shared account and when its consent ends; the day each stored balance was true; one row per bank consent, with the session ID that closes it (always NULL in `finance query`); how often a connection was disconnected or brought back. |
 | `transactions` | Full Plaid fields + `raw_json`. `pfc_*` = Plaid personal_finance_category (on an imported OFX money-in row, the income code its `TRNTYPE` means: `INCOME_WAGES` or `INCOME_INTEREST_EARNED`; the type itself is in `raw_json`). `removed=1` means Plaid removed it; the row is kept but excluded from views. |
-| `categories` | Rent & Utilities, Groceries, Eating Out, Transport, Shopping, Subscriptions, Entertainment, Health, Travel, Income (`is_income`), Transfers (`is_transfer`), Fees, Other. `monthly_cap` is the budget (NULL = none). |
+| `categories` | The 36 built-in [categories](#categories) and the ones you made, with `is_income` (Income) and `is_transfer` (Transfers). `monthly_cap` is the budget (NULL = none). |
 | `plaid_category_map` | Plaid PFC code (detailed or primary) → category. Detailed wins, e.g. `FOOD_AND_DRINK_GROCERIES` → Groceries, but other `FOOD_AND_DRINK` → Eating Out. Card/loan payments and transfers → Transfers. Unknown → Other. Plaid has no "subscription" category, so Subscriptions is filled by rules/AI. |
 | `classifications` | One row per transaction: `category_id`, `source` (`plaid`/`rule`/`ai`/`user`), `confidence`, `note`, `rule_id`. |
 | `rules` | `match_field` (`merchant_name`/`name`), `match_type` (`exact` = case-insensitive equality; `regex` = case-insensitive Python `re.search`), `pattern`, `category_id`, `priority` (higher wins; ties go to the older rule), `created_from`. |
 | `holdings`, `liabilities` | Snapshots from the investments / liabilities products (key fields + `raw_json`). |
 | `sync_log` | One row per Item per sync: counts, error, details (balances/liabilities/investments outcome). |
-| `link_attempts` | Every Link completion the server saw: `exchanged` (with `accounts`: the bounded name, mask and subtype Plaid reported, so a second completion or a re-link after a failed first sync is compared with it too), `exchanged_pending` (its Item is stored but Plaid's evidence is unresolved: out of totals until Check again), `possible_same_login` (accounts overlap an existing login: nothing was exchanged; the page asks, and `challenge_hash` / `public_token_hash` / `evidence_hash` bind that one question), `duplicate_blocked` / `duplicate_counted` (old-style refusals), older `duplicate_removed` rows (a re-link an earlier build exchanged and removed), `rejected`, `error`. |
+| `link_attempts` | Every Link completion the server saw: `exchanged` (with `accounts`: the bounded name, mask and subtype Plaid reported, so a second completion or a re-link after a failed first sync is compared with it too), `exchanged_pending` (its Item is stored but Plaid's evidence is unresolved: out of totals until Check again), `possible_same_login` (accounts overlap an existing login, or one without last-4 digits can't be told apart from it: nothing was exchanged; the page asks, and `challenge_hash` / `public_token_hash` / `evidence_hash` bind that one question), `duplicate_blocked` / `duplicate_counted` (old-style refusals), older `duplicate_removed` rows (a re-link an earlier build exchanged and removed), `rejected`, `error`. |
 | `balance_snapshots` | `(account_id, date, current, available, iso_currency)`, PK `(account_id, date)`. One row per account per local day, upserted at the end of every successful sync. Net worth history comes only from these (never back-filled). |
 | `ai_runs` | One row per `ai-queue`: `run_id` (`ai-YYYYmmdd-HHMMSS`, UTC), `created_at`, `applied_at` (NULL until applied), `queued_groups`, `queued_txns`, `summary_json` (the `ai-apply` output). |
 | `ai_run_groups` | The queue snapshot, PK `(run_id, group_id)`: `merchant`, `rule_field`, `rule_pattern`, `transaction_ids_json`. `ai-apply` only touches transactions listed here. |
 | `ai_reviews` | One row per transaction the AI has looked at (PK `transaction_id`): `run_id`, `reviewed_at`, `verdict` (`changed` / `confirmed` / `flagged`), `category_id` (after the review), `confidence`, `note`. |
-| `manual_accounts` | What Plaid can't see, entered by hand: `kind` (`bank`, `credit_card`, `investment`, `loan`, `vehicle`, `property`, `other_asset`, `other_liability`), `name`, `institution`, `subtype`, `balance` (always ≥ 0; liabilities are subtracted by kind), `credit_limit`, `interest_rate` (APR %), `original_amount`, `monthly_payment`, `match_pattern` (loans and credit cards), `vehicle_make/model/year`, `balance_as_of` (the day the entered balance was true), `created_at`, `updated_at`, `archived_at` (archived rows leave every total). v7: `vin`, `vehicle_trim`, `mileage`, `mileage_as_of`, `zip_code` (vehicles), `address` (property), `vin_decoded` (the VIN NHTSA last decoded), `value_source` (`user` = the typed value wins, `estimate` = the balance follows the estimate). v8: `vehicle_condition` (`fair` / `good` / `excellent`, what Carfax prices; `good` by default). v9: `linked_loan_id` (a vehicle / property: the manual loan it's financed by; its equity counts only that loan). |
+| `manual_accounts` | What Plaid can't see, entered by hand: `kind` (`bank`, `credit_card`, `investment`, `loan`, `vehicle`, `property`, `other_asset`, `other_liability`), `name`, `institution`, `subtype`, `balance` (always ≥ 0; liabilities are subtracted by kind), `credit_limit`, `interest_rate` (APR %), `original_amount`, `monthly_payment`, `match_pattern` (loans and credit cards), `vehicle_make/model/year`, `balance_as_of` (the day the entered balance was true), `created_at`, `updated_at`, `archived_at` (archived rows leave every total). v7: `vin`, `vehicle_trim`, `mileage`, `mileage_as_of`, `zip_code` (vehicles), `address` (property), `vin_decoded` (the VIN NHTSA last decoded), `value_source` (`user` = the typed value wins, `estimate` = the balance follows the estimate). v8: `vehicle_condition` (`fair` / `good` / `excellent`, what Carfax prices; `good` by default). v9: `linked_loan_id` (a vehicle / property: the manual loan it's financed by; its equity counts only that loan). v22: `currency`. v31: `linked_account_id` (a vehicle / property: the `accounts.account_id` of the synced loan or mortgage it's financed by, instead of `linked_loan_id`; never both). |
 | `asset_valuations` | One row per successful estimate: `account_id`, `value` (Carfax: the trade-in; Redfin: the Estimate), `source` (`carfax` / `redfin`), `miles`, `subject` (the VIN / address valued), `fetched_at` (UTC), `raw_json` (the response, trimmed), `details_json` (v8: what the page shows beside the value: Carfax private sale / dealer retail / records / odometer / specs / condition; Redfin beds, baths, sqft, last sold, location, listing photo). Rows from the providers used earlier (`marketcheck` / `rentcast`, with their `low` / `high`, `flag`, `confirmed_at`) are kept as history but never shown, used or charted. |
 | `api_usage` | The free-tier guard, PK `(provider, month)`: `calls` this local month (counted before each call, failed ones too), `blocked_until` / `blocked_reason` (NHTSA's refusal stops it until the 1st of next month; a bot wall stops Carfax / Redfin for 7 days, OpenStreetMap for 7, Commons for 1). Rows of retired providers are left as history. |
 | `api_calls` | One row per outbound call, reserved before it's sent: `provider`, `account_id` (NULL for a picture: it's shared), `trigger` (`save` / `refresh` / `daily`; `seed` on old rows), `at`, `day`, `status`, `outcome` (`ok` / `error` / `timeout` / `blocked` / `none`: answered, no estimate for this home), `note` (Redfin: `via https` / `via chrome`, `photo`, `image`). The per-account limits and the 32-day window read it. |
 | `asset_images` | v9, the car / property pictures, PK `key` (`vehicle:<year>\|<make>\|<model>`, shared by every account with that car; `property:<address>`): `kind`, `status` (`ready` / `none`: nothing usable, tried again after 30 days / `error`: tried again the next day), `source` (`commons` / `redfin` / `osm`), `file` (in `data/images/`), `cutout` (background removed), `width`, `height`, `credit` / `credit_url` / `artist` / `license` (shown under it), `lat` / `lng` / `pin_x` / `pin_y` (a map: the home and where it is on the tile), `note`, `fetched_at`. |
 | `manual_balance_history` | `(manual_account_id, date, balance)`, PK both: the entered balance on its `balance_as_of`, plus a loan's balance after each applied payment. Net worth history reads these. |
 | `loan_payments` | A bank transaction applied to a manual loan or credit card, PK `transaction_id` (one account, once): `loan_id` (the manual account), `amount`, `interest`, `principal` (a card payment is all principal), `applied_at`, `source` (`auto` / `ai` / `user`). |
-| `settings` | Dashboard preferences every device shares, PK `key`, `value` (JSON), `updated_at`. `chart_excluded_categories`: the categories hidden from the Overview's "Where it went" chart. `networth_excluded`: the accounts Custom net worth leaves out. `excluded_accounts`: the account policy, the accounts every read leaves out (spending, budgets, cash flow, transactions, holdings, net worth); separate from Custom's selection. `loan_on_card`: the loans held on a credit card, `{"<loan id>": <card id>}` (see [A loan held on a credit card](#a-loan-held-on-a-credit-card)). |
+| `settings` | Dashboard preferences every device shares, PK `key`, `value` (JSON), `updated_at`. `chart_excluded_categories`: the categories hidden from the Overview's "Where it went" chart. `networth_excluded`: the accounts Custom net worth leaves out. `excluded_accounts`: the account policy, the accounts every read leaves out (spending, budgets, cash flow, transactions, holdings, net worth); separate from Custom's selection. It is `hidden_accounts` (the ones you hid) and `duplicate_accounts` (SimpleFIN copies that don't count) together, always written with them. `left_out.<section>` (`spending`, `budgets`, `bills`, `goals`, `investments`, `transactions`): the accounts left out of that section only; Net worth (Custom) is `networth_excluded`. `loan_on_card`: the loans held on a credit card, `{"<loan id>": <card id>}` (see [A loan held on a credit card](#a-loan-held-on-a-credit-card)). |
 | `holding_snapshots` | `(date, account_id, security_id, ticker, quantity, price, value)`, PK `(account_id, security_id, date)`: one row per security per day, written after a sync whose holdings call succeeded. The portfolio chart comes only from these (never back-filled). |
 | `institutions` | Bank logo cache, PK `institution_id`: `name`, `logo_png` (the checked image bytes: PNG, or the site's JPEG/GIF/WebP/ICO), `logo_source` (`plaid` / `site` / `none`), `primary_color`, `url`, `fetched_at`. |
 | `security_logos` | Holding logo cache, PK `ticker`: `png` (NULL on a miss), `source` (`fmp` / `none`), `fetched_at`. A miss is retried after 30 days. |
 
-`SCHEMA_VERSION` moves with the schema (the comment on it in `db.py` lists every step; v2 added `balance_snapshots`, v3 the three `ai_*` tables, v4 the manual accounts, loan payments and holding snapshots, v5 the two logo caches, v6 `settings`: dashboard preferences shared by every device, one JSON value per key; today only `chart_excluded_categories`; v7 the valuation columns, `asset_valuations`, `api_usage`, `api_calls`, `vin_decodes`; v8 Carfax / Redfin in `asset_valuations` (rebuilt with every row kept: SQLite can't change a CHECK) and `vehicle_condition`; v9 `linked_loan_id` and `asset_images`: the upgrade links a vehicle to its loan when there is exactly one active vehicle and one active auto loan, a property when there is one property and one mortgage, and nothing otherwise). Upgrades keep every row: `db.connect` applies
+`SCHEMA_VERSION` moves with the schema (the comment on it in `db.py` lists every step; v2 added `balance_snapshots`, v3 the three `ai_*` tables, v4 the manual accounts, loan payments and holding snapshots, v5 the two logo caches, v6 `settings`: dashboard preferences shared by every device, one JSON value per key; today only `chart_excluded_categories`; v7 the valuation columns, `asset_valuations`, `api_usage`, `api_calls`, `vin_decodes`; v8 Carfax / Redfin in `asset_valuations` (rebuilt with every row kept: SQLite can't change a CHECK) and `vehicle_condition`; v9 `linked_loan_id` and `asset_images`: the upgrade links a vehicle to its loan when there is exactly one active vehicle and one active auto loan, a property when there is one property and one mortgage, and nothing otherwise; v29, v30 and v32 the Enable Banking tables; v31 `linked_account_id`: the upgrade links nothing). Upgrades keep every row: `db.connect` applies
 the schema with `CREATE ... IF NOT EXISTS` and recreates the views when `PRAGMA user_version` is behind,
 so the live DB upgrades itself on the next `finance serve` / `finance sync` without touching existing rows.
 
@@ -518,8 +528,32 @@ Loans keep their panel. The data is `GET /api/manual/<id>/detail`:
 - **What it's worth**: a car's Carfax trade-in, private sale and dealer retail (at its mileage and condition), then
   "Want to sell? Get a Carfax cash offer"; a home's Redfin Estimate and its last sold price, beds / baths / sqft, and
   the listing link. No estimate: "not checked yet" until Redfin (Carfax) is asked, then "no estimate" and why.
-- **Loan & equity** (a home: Mortgage & equity): only the loan linked to it (`linked_loan_id`: the edit form's Loan /
-  Mortgage picker, or `finance manual edit N --loan ID`), with equity = value − that loan's balance. No link: no equity.
+- **Loan & equity** (a home: Mortgage & equity): only the loan linked to it, with equity = value − that loan's balance.
+  No link: no equity. An asset has at most one loan, and setting one kind clears the other:
+  - a **manual** loan (`linked_loan_id`: the edit form's Loan / Mortgage picker, or `finance manual edit N --loan ID`);
+  - a **synced** loan or mortgage from a connected bank (`linked_account_id`: the same picker, or `finance manual edit N
+    --synced-loan ACCOUNT_ID`; `--clear linked_account_id` removes it). Its balance is the bank's, so equity follows each sync. The
+    payment, rate and next payment show only when the bank reports them, and the payoff only when it reports both the
+    payment and the rate. The payoff date is an estimate: it counts the whole payment toward the loan, and a bank's
+    figure can include taxes and insurance. No balance reported, or one carried forward because the bank consent
+    has expired or was just renewed: no equity until the next sync brings a balance (renew an expired consent first).
+    The card leaves out what the bank doesn't report and says so.
+
+  The picker lists the loans your banks sync, then the ones added by hand. Picking a loan that is linked to another car
+  or home moves it (the CLI flags leave the other link alone). A loan whose balance is carried forward stays in the list,
+  and the form says there is no equity until it syncs.
+
+  A link changes no total: the debt counts once, as the loan it already is. If the bank is disconnected, stops sharing
+  the loan (it was left out when the consent was renewed) or the account goes away, no equity shows, the picker doesn't
+  offer the loan, and the link works again when the same account comes back (a new connection to the bank
+  can give it a new id: then pick it again). Nothing is converted: a loan in another currency than the car or
+  home shows its balance but no equity.
+
+  A loan you hide from every total (Settings, Accounts in totals, or `finance accounts hide`), manual or synced, gives no
+  equity. The page says its loan is hidden and nothing else about it, also when the bank consent has expired or the bank
+  stopped sharing the loan. The picker and `finance manual list` don't offer it, but a link it already has stays, as "A
+  hidden account". Count the loan again and the equity is back, once its balance is current. A synced loan left out only
+  as a SimpleFIN duplicate still gives equity.
 - **Value history**: the Carfax / Redfin checks (never the retired providers' rows).
 - A car's **specs** (NHTSA + Carfax: one engine row, Carfax's body style, fuel, drive, …) and **safety & driver
   assist** (only what NHTSA's decode of the VIN lists).
@@ -584,6 +618,61 @@ uv run finance photos --account 3         # its picture now (if it's due; --forc
 uv run finance api-usage                  # Carfax 1 used / cap 6 / free page, no key ...
 ```
 
+## Accounts in totals
+
+Every account counts until you say otherwise. **Settings → Accounts in totals** and `finance accounts` change that. An
+account that doesn't count keeps syncing, nothing is deleted, and counting it again brings every number back.
+
+```sh
+finance accounts visibility                       # every account: counted, left out of sections, hidden, or a copy
+finance accounts hide 1234                        # out of every total (last digits, a name, part of one, or an id)
+finance accounts unhide 1234                      # count it again
+finance accounts exclude 1234 --from budgets      # out of chosen sections only
+finance accounts include 1234 --in budgets        # count it there again (every section without --in)
+```
+
+### Hide an account everywhere
+
+A hidden account leaves every total, report and agent answer. Its transactions show only when you pick it by name in the
+Account filter on Transactions.
+
+**What agents can see.** A hidden account is in no tool's answer, even when asked for by name. An agent is told only how
+many accounts are hidden. An agent can hide an account or count it again only after you approve. This covers the agent
+tools, Ask, MCP and the scheduled reports. An agent that can run commands on your computer can still read a hidden account
+with `finance query`, or count it again with `finance accounts unhide`.
+
+**Earlier chats.** Ask stops using what it said earlier in the same chat, because those answers can name the account; a
+line in the chat shows where it started fresh. An agent outside the app (Hermes, or an MCP client) keeps its own chat
+history, so start a new chat there after you hide an account.
+
+### Leave an account out of some sections
+
+In the dashboard this is "Leave out of some sections" on the same card. The account still counts in the other sections.
+Agents still see it, with the sections that leave it out. An account hidden everywhere stays hidden whatever its sections
+say.
+
+| section | what stops counting it |
+|---|---|
+| `networth-custom` | the Custom net worth: the same saved choice as `finance networth-custom` and the Accounts page's Edit sheet |
+| `spending` | the Overview's spending, pace and cash flow, `finance spend` and `cashflow`, Reports and the forecast |
+| `budgets` | the Budgets page, budget alerts, `finance budget-status`, each category's spend in Settings |
+| `bills` | Recurring, the bills calendar, upcoming bills. A bill tracked from its charge stops showing while the account is left out |
+| `goals` | goals on that account show no figure, and Monthly savings doesn't count its money |
+| `investments` | Investments and Loans & debt, and the Overview's "minimum due" reminder for a card left out here. Net worth still counts the account, and a car or home still shows equity from a loan left out here |
+| `transactions` | the Transactions list, its counts and the review queue. Its payments show when you pick the account there, or name it with `finance txns --account` |
+
+Budgets and Spending can differ on purpose: the bills still due in each are the bills of the accounts it counts. Exports
+(CSV) and the All net worth leave out only accounts hidden everywhere. A page with accounts left out says how many
+("2 accounts left out"), and lists them when you tap it.
+
+### Hidden accounts and duplicates
+
+Your hidden accounts (`hidden_accounts`) and SimpleFIN's duplicate copies (`duplicate_accounts`) are two lists, and an
+account counts only when it's in neither. Answering a duplicate question changes only the duplicates; hiding and
+unhiding change only yours. Both copies of a pair are one real account, so hiding the copy that counts leaves the
+other out too. `excluded_accounts`, the account policy under [Agent read commands](#agent-read-commands), is the two
+lists together.
+
 ## Categories
 
 `finance categories` lists and changes the categories the dashboard's Settings → Categories card manages. The 36
@@ -608,12 +697,13 @@ agent tools return, and exit 2 with a one-sentence `error:` when a change is ref
 
 ## Agent read commands
 
-`spend`, `budget-status`, `txns`, `networth`, `bills`, `loans`, `holdings`, `cashflow`, `reports-spending`,
+`spend`, `budget-status`, `txns`, `networth`, `bills`, `loans`, `holdings`, `cashflow`, `goals`, `reports-spending`,
 `reports-cashflow` and `reports-forecast` are how Hermes reads the data: plain CLI calls on the same machine, so they
 keep working when the dashboard is down. They:
 
 - open the DB **read-only** (`mode=ro` + `query_only` + the read authorizer, like `finance query`), never
-  upgrade its schema, and never call Plaid. A missing DB or an older schema exits 1 and changes nothing;
+  upgrade its schema, and never call a bank. A missing DB or an older schema exits 1 and changes nothing (on an older
+  schema, run `finance sync` once to upgrade it);
 - build their numbers with the **same functions the dashboard API uses**, so the CLI and the page always agree:
   `spend` sums with `insights.spend_by` (the same function behind the category totals, pending spend and cash flow), `budget-status`
   is `insights.category_spend` / `budgets` / `pace_projection`, `txns` is `api.transaction_page` (the
@@ -657,7 +747,9 @@ day) next to `assets` / `debts` / `net`; with the flag, the top `assets` / `debt
 worth the way I count it" is one call, and so is changing what counts:
 `networth-custom --exclude <nw_id>...` / `--include <nw_id>...` / `--reset` (everything counts) /
 `--preset cash-and-debts` (cash minus every debt) / `--list`.
-The **account policy** is separate from Custom: `finance account-policy --exclude <id>...` / `--include <id>...` /
+To hide an account from every total, or leave it out of some sections only, see [Accounts in totals](#accounts-in-totals).
+
+The **account policy** is what hiding an account changes, by id, for scripts. It is separate from Custom: `finance account-policy --exclude <id>...` / `--include <id>...` /
 `--import FILE` / `--clear` / `--list` (or `POST /api/settings {excluded_accounts}`) leaves accounts out of **every**
 read: spending, budgets, pace, alerts, cash flow, recurring detection, the Transactions page and exports, holdings,
 the portfolio chart, debt and both the All and Custom net worth. It is one denylist (`excluded_accounts`) and stays
@@ -709,11 +801,12 @@ The Reports pages are drawn from one module, `src/hermes_finance/reports.py`, on
 - **Forecast** (`forecast`): the chosen cash accounts (checking first; savings only when ticked in) at the bank's
   **available** balance (`forecast_accounts`). Loans, cards and investments are out; an account in another currency is
   its own line and is never added to the display currency. Bills and subscriptions expected in the window are events.
-  A **detected paycheck** (`detected_paychecks`) needs three or more deposits on a steady cadence, like the bill
-  detection (`insights.recurring`), and is only listed until the owner answers it — one answer per source, `add` /
-  `omit`, kept in the `reports_paychecks` setting under a key bound to its account and currency
-  (`account_id|currency|description`), so an Add never follows a same-named source on another account — and only
-  `add` puts it in the line. Everyday spending is
+  A **detected paycheck** (`detected_paychecks`, `payfit.py`) needs three or more deposits that fit one pay schedule,
+  read from the payer's last six months of deposits together. It is only listed until the owner answers it — one answer
+  per source, `add` / `omit`, kept in the `reports_paychecks` setting under a key bound to its account and currency
+  (`account_id|currency|description`), so an Add never follows a same-named source on another account — and only `add`
+  puts it in the line. How paychecks are read, choosing sources and adding expected money:
+  [Manage inflows](#manage-inflows), below. Everyday spending is
   one daily rate from the last three complete months, leaving out fixed bill categories and recurring bills (they are
   drawn as their own events); it is drawn three ways: **Expected**, **Lower everyday spending** and **Higher
   everyday spending**, each a daily path with its end balance. They are scenarios, never a confidence interval; no
@@ -729,20 +822,64 @@ finance reports-forecast --json                     # every point, event and war
 Every total is in the display currency; every amount follows the app's sign convention (money out positive for
 spending, negative for income in `spend`; the forecast's events are signed the other way — money out negative).
 
+### Manage inflows
+
+**Reports → Forecast → Manage inflows** is where you choose which paychecks count and add money you expect.
+
+**Paycheck sources.** Select a merchant and account to use it as a paycheck, and leave **Exclude outliers** on to
+estimate regular pay without exceptional deposits. The forecast still needs enough history to infer a schedule; choosing a
+merchant does not change any transaction. With **Exclude outliers** off, every deposit counts as a check and the usual gap
+between them sets the schedule.
+
+**How your pay is read.** Forecast looks for one schedule that explains the payer's deposits: weekly, every two weeks, every
+four weeks, twice a month, monthly or every two months. It allows for a check that posts a few days early or late, for
+weekends, for bank holidays in the US, the euro area and the UK, for a missed payday and for an occasional extra deposit. A
+late check doesn't move the next payday. A payday that passes with nothing near it is added as late. When more than another
+full pay cycle passes, the pay is treated as stopped.
+
+**When your pay changes.** One check of a different size doesn't change future pay. Two in a row of about the same new size
+do, and for the first few checks after that the page says so, for example "Forecast now uses $910 a paycheck. It was $1,300."
+
+**When it isn't sure.** If a deposit near payday is much smaller than usual, larger than usual, or one of two that both fit,
+Forecast asks you to check that payday and leaves it out. If the paycheck is still due, use **Add planned inflow** to include
+it. A single check on payday that is up to about a third under your usual pay gets no warning. If two schedules fit about
+equally well, the page shows both dates and says which one it uses. With only three to five checks so far, twice-a-month
+pay can be read as every two weeks.
+
+**What it can't read.** Two separate deposits on every payday, tips that change every week, or a date like the fourth Friday
+of the month, which is read as a day of the month. Add those as planned inflows.
+
+**Planned inflows.** Use **Add planned inflow** for any one-off deposit too: enter its label, date, positive amount and
+cash account. It counts once, if the account is selected and the date is in the window.
+
+**Matching a deposit.** When the deposit posts, use **Match to deposit** and confirm a transaction in the same account and
+currency. The plan stays visible with the expected and actual deposit, but stops contributing to the forecast. A deposit
+can fulfill only one plan. Choose **Unmatch** to undo a link; the bank transaction is never changed. If an imported
+deposit disappears after a correction, the link is flagged for review rather than silently putting the plan back in the
+forecast.
+
+Hiding an account, or leaving it out of Spending, takes its paycheck sources and planned inflows off the page; they
+return when the account counts again.
+
 ## Agent tools: Hermes plugin and MCP server
 
 The read commands above are also agent tools, with the same names in both adapters and the same answers as the
 command's `--json`: `finance_spend`, `finance_budget_status`, `finance_transactions` (`txns`), `finance_networth`,
 `finance_bills`, `finance_loans`, `finance_holdings`, `finance_cashflow`, `finance_reports_spending`,
-`finance_reports_cashflow`, `finance_reports_forecast` and `finance_status`. Their arguments are
+`finance_reports_cashflow`, `finance_reports_forecast`, `finance_goals`, `finance_rules`, `finance_categories` and
+`finance_status`. Their arguments are
 the commands' flags (`month`, `since`, `until`, `category`, `merchant`, `account`, `limit`, `by`, `search`,
-`flagged`, `uncategorized`, `history`, `custom`, `next`, `months`, `days`). Four write tools: `finance_set_category`,
-`finance_add_rule` (regex by default; a pattern matching no transaction is refused), `finance_set_cap` and
-`finance_track_bill` (`action` track / update / stop, `merchant`, `every`, `varies`, `usually`), plus the three
-category tools `finance_create_category`, `finance_update_category` and `finance_delete_category` (`id`, `name`,
-`icon`, `group`, `hidden`). `finance_sync`
+`flagged`, `uncategorized`, `history`, `custom`, `next`, `months`, `days`). Eight write tools: `finance_set_category`,
+`finance_add_rule` (regex by default; a pattern matching no transaction is refused), `finance_set_cap`,
+`finance_track_bill` (`action` track / update / stop, `merchant`, `every`, `varies`, `usually`), the three
+category tools `finance_create_category`, `finance_update_category` and `finance_delete_category`, and
+`finance_set_account_visibility`, below. `finance_sync`
 (`refresh`) syncs now and says what changed, with `data_age` (also in `finance_status`): no approval,
-except `refresh=true` on a paid Plaid plan (Plaid bills each refresh). 23 tools. One
+except `refresh=true` on a paid Plaid plan (Plaid bills each refresh). `finance_account_visibility`
+(`finance accounts`) names the accounts that count and only says how many are hidden, and
+`finance_set_account_visibility` (`action` hide / count / exclude / include, `account`, `sections`) changes one after you
+approve. An account left out of some sections is named, with the sections that leave it out. A hidden account is in
+no tool's answer, even when asked for by name. 25 tools. One
 definition each, in `src/hermes_finance/tooldefs.py`, shared by:
 
 - **The Hermes plugin** (`hermes_plugin/`, a standalone plugin directory): the reads open the database read-only; each
@@ -773,16 +910,16 @@ definition each, in `src/hermes_finance/tooldefs.py`, shared by:
 `#/overview`, `#/transactions` (filters in the query: `?category=Shopping`, `?bank=Chase`,
 `?account=` (an account id, `manual:<id>` for a hand-entered account; repeat for any of several),
 `?kind=review|spend|income|transfers`, `?q=`, `?source=paychecks|interest_tax_refunds|other` for one income
-source of the Cash flow report), `#/budgets`, `#/recurring`, `#/accounts`, `#/investments`,
-`#/debt`, `#/settings`, `#/setup` (first run); `?month=YYYY-MM` picks a past month on Overview/Transactions/Budgets.
+source of the Cash flow report), `#/budgets`, `#/goals`, `#/recurring`, `#/accounts`, `#/investments`,
+`#/debt`, `#/reports`, `#/settings`, `#/setup` (first run); `?month=YYYY-MM` picks a past month on Overview/Transactions/Budgets.
 The left sidebar (below 1024px a drawer plus a tab bar: Overview, Transactions, Budgets, Accounts and
 Settings; the drawer lists Overview, Transactions, Budgets, Goals, then Accounts, Recurring, Investments, Loans & debt,
 with Settings at its bottom; the desktop sidebar has Goals under Budgets too) has the page nav with counts, net
 worth, accounts grouped by bank plus "Added by you" (expand, "show all" for sub-$1 accounts, Reconnect on broken ones)
-and the connections footer with **Add account** and **Settings**. Settings holds Connections, Access &
-security, the AI provider, Connect other agents (MCP), Sync & alerts, Valuations, Region (currency and locale for every
-amount and date), Appearance (dark / light / system) and Data (export CSV, backup, import); everything saves as it
-changes. Add account → **Import a file** reads a bank's CSV (the columns are matched in a preview), OFX or QFX into a
+and the connections footer with **Add account** and **Settings**. Settings holds Connections,
+[Accounts in totals](#accounts-in-totals), Access & security, the AI provider, Connect other agents (MCP), Sync & alerts,
+Valuations, Region (currency and locale for every amount and date), Appearance (dark / light / system), Data (export
+CSV, backup, import), Categories and Categorization rules; everything saves as it changes. Add account → **Import a file** reads a bank's CSV (the columns are matched in a preview), OFX or QFX into a
 manual account; rows already there are skipped. A PDF bank statement can be imported too, for one deposit account with
 a text layer and printed balances: the parser is local and generic, it refuses scans, card statements, more than one
 account and anything whose transactions don't add up to the printed balances, and it never guesses. Teaching a layout
@@ -809,7 +946,8 @@ rings, bars, sparklines and category badges, no glows and no motion (charts draw
   the header says "2 hidden · Show all"; "Hide fixed bills" hides `insights.FIXED_CATEGORIES`. The choice is
   saved on the server (`chart_excluded_categories`), so phone and desktop agree; no total, budget, alert or read
   command uses it. A doughnut with one slice is a full ring (no separator notch).
-- **Transactions**: search, filter chips, bank filter, per-row category select. Changing a category saves it
+- **Transactions**: search, filter chips, bank and account filters (a hidden or left-out account's payments
+  show only when you pick it there), per-row category select. Changing a category saves it
   (`source=user`) and offers "Always file <merchant> here", which adds an exact user rule and re-files the
   merchant's other rows (AI guesses included, user decisions never).
 - **Budgets**: a card per capped category with a 6-month mini chart and a summary of your caps (budgeted,
@@ -853,8 +991,9 @@ rings, bars, sparklines and category badges, no glows and no motion (charts draw
 - **Loans & debt**: total owed with card utilization and loan payoff groups (paid-off celebration), the
   biggest loan's payoff ring, payments coming up, and every debt sortable by balance / rate / time left /
   monthly payment. A loan opens a panel with its balance over time, details and matched payments.
-- **Add account**: Link a bank or card (Plaid, with the slot meter) · Add a property · Add a vehicle · Add
-  manually (bank, card, investment, loan, car, other asset, other liability), with inline validation.
+- **Add account**: Link a bank or card (Plaid, with the slot meter; [SimpleFIN](simplefin.md); or
+  [Bank in Europe](enablebanking.md)) · Add a property · Add a vehicle · Add manually (bank, card, investment, loan,
+  car, other asset, other liability) · Alpaca · Import a file, with inline validation.
 
 Card grids are packed like masonry on a 4px row grid (three columns from 1200px, two from 760px, one on phones).
 A packed card is at least its area's height, never pinned to it, so content that grows inside it (an editor, an
@@ -876,6 +1015,9 @@ DB and served from this server; the page never loads an image from anywhere else
   Alpaca's icon (its site's) is retried the same way by `finance alpaca-sync`. A logo sits on a light round chip, and the
   status dot stays. A manual account uses a bank's logo only when its typed institution is exactly a cached
   bank's name; otherwise its kind icon.
+- **European banks** ([Enable Banking](enablebanking.md)): the logo from Enable Banking's own folder, and no other host.
+  Most are a symbol beside a word, too wide for the round chip, so the server keeps the symbol (or a word's first
+  letter). A logo with nothing to cut out gives the initials bubble.
 - **Holdings**: `https://financialmodelingprep.com/image-stock/<TICKER>.png` for stocks, ETFs and funds, in
   `finance sync` (after holdings) and `finance refresh-logos`. Cash keeps its `$` badge; crypto, unknown types
   and odd or empty tickers keep the letters. A miss is retried after 30 days; network trouble isn't a miss.
@@ -894,11 +1036,12 @@ All behind the same Host/Origin/identity gate as the page. GETs take `?month=YYY
 | endpoint | returns |
 |---|---|
 | `GET /api/overview` | month summary, pace, budgets (net `left`, `total_due`, `bills_due`, `under` / `under_count`, `over_amount`), category spend (each with `due`, `bills_due`, `left`), alerts, bills, upcoming, cash flow, net worth headline (with manual accounts, and its `custom` block), investments / debt tiles, cards due soon, 6-month category history, recent, last sync, `chart` (the hidden categories and the fixed-bill list) |
-| `GET /api/transactions?month=&q=&category=&bank=&kind=&limit=&offset=` | `{total, counts, rows}`; rows carry `logo_url` / `icon_url` (allowed hosts only), the initials `seed`, `review`, `ai_flagged`, the AI's `ai_note` and the bank's `institution_id` |
+| `GET /api/transactions?month=&q=&category=&bank=&account=&kind=&limit=&offset=` | `{total, counts, rows}` (`account`: an id, may repeat; a hidden account's rows come only when it is asked for, and `hidden_accounts` names it; the same for one left out of the list, in `left_out_accounts`); rows carry `logo_url` / `icon_url` (allowed hosts only), the initials `seed`, `review`, `ai_flagged`, the AI's `ai_note` and the bank's `institution_id` |
 | `GET /api/budgets` | category spend (each with `suggested`: the editor's suggestion, capped or not, null when there's no usable one), budgets, suggested caps for uncapped categories only (the visible list), `suggestion_hero` (true only with no cap at all), 6-month history per category with coverage |
 | `GET /api/recurring` | recurring items and monthly totals per kind |
-| `GET /api/accounts` | Items (no tokens) with accounts, slots used, net worth (Plaid + manual, groups each with its `custom` part, `custom` = the Custom net worth with the accounts it leaves out, history with `custom_assets` / `custom_debts` / `custom_net` per point), manual accounts, 60-day sparklines from snapshots, connected institution ids, and `institutions` (per cached bank: `logo` yes/no with its version `v`, and `color`) |
+| `GET /api/accounts` | Items (no tokens) with accounts, slots used, net worth (Plaid + manual, groups each with its `custom` part, `custom` = the Custom net worth with the accounts it leaves out, history with `custom_assets` / `custom_debts` / `custom_net` per point), manual accounts, `loan_options` (the loans a car or home can be linked to, manual then synced: `id`, `name`, `institution`, `mask`, `balance`, `currency`, `synced`), 60-day sparklines from snapshots, connected institution ids, and `institutions` (per cached bank: `logo` yes/no with its version `v`, and `color`) |
 | `GET /api/manual[?archived=1]`, `GET /api/manual/match[?pattern=&kind=loan\|credit_card&id=]` | manual accounts + totals; the loan and card forms' match preview, with `preview`: the 90-day dry run under match-payments' guards `{days, since, count, total, paired, paired_total, waiting, elsewhere}` (without a pattern: names to offer; for cards only unpaired card payments no pattern claims) |
+| `GET /api/accounts/visibility`, `POST /api/accounts/visibility` | every account with its `state` (`counted` / `hidden` / `duplicate`), the sections that leave it out (`left_out`) and the counts; `{id, state: hidden \| counted, left_out?: [sections]}` changes one account → the same answer plus `changed` |
 | `GET /api/settings`, `POST /api/settings` | `{chart_excluded_categories, fixed_categories, networth_excluded, excluded_accounts}`; POST any one or more of `{chart_excluded_categories: [names]}` (spending categories, case-insensitive, saved once each; only the "Where it went" chart reads it), `{networth_excluded: [ids]}` (the accounts Custom leaves out: Plaid `account_id`s or `manual:<id>`, once each; an id that isn't a current account is dropped and the answer says so in `note` / `dropped`; not a list: 400) and `{excluded_accounts: [ids]}` (the account policy: every read leaves them out; an id that isn't a current account is kept and reported in `unresolved`; not a list of non-empty strings: 400). Same Host/Origin/JSON gate as every write |
 | `GET /api/investments` | total, accounts (Plaid + manual; each with `residual`: its balance minus its holdings + cash), holdings, allocation by holding (the residual as a last row with `residual: true`, from a cent) / account type, breakdown, history and change chips (null without enough real snapshots) |
 | `GET /api/debt` | total owed, cards (utilization, APR, minimum, due date), loans (APR, payment, remaining, payoff, payments left, matched payments, balance history), groups, upcoming payments, stats |
@@ -913,7 +1056,7 @@ All behind the same Host/Origin/identity gate as the page. GETs take `?month=YYY
 | `POST /api/budgets/cap` | `{category, monthly_cap}`: a spending category, 0–100000, or `null` to clear |
 | `POST /api/manual`, `POST /api/manual/<id>`, `POST /api/manual/<id>/archive` | create (`{kind, ...fields}`), edit (the fields to change; `null` clears an optional one), archive. A loan also takes `on_card` (a manual credit card's id, or `null` to unlink; field `on_card` in an error); each loan in `/api/manual` carries `on_card` (`{id, name, counted, reason, label}` or `null`), each card `instalments` and `instalment_loans`. Errors are 400/404 with `{error, field}`. A vehicle / property's create / edit also returns `decoded`, `decode_problem` and `estimate_result` (`{ok, message, called, reason, value, applied, blocked_until}`); its picture is then fetched in the background when due |
 | `POST /api/manual/<id>/refresh`, `POST /api/manual/<id>/use-estimate` | "Refresh estimate" (one guarded call, at most one per account per day; the result in `estimate_result`) and "Use estimate again". Each manual vehicle / property in `/api/accounts` and `/api/manual` carries `valuation` (`source`, the latest `estimate` with its date and basis, `last_error`, `can_refresh` / `refresh_note`, `mileage_nudge`, the form `note`), and `/api/accounts` has `valuation` for Carfax and Redfin (`enabled`, this month's `calls` / `cap`, `blocked_until`, the privacy / off notes) |
-| `GET /api/manual/<id>/detail` | The car / property page: `value` (amount, basis line, change since the last check), `table` (Carfax's three figures / Redfin's estimate and last sold, `empty`: "not checked yet" / "no estimate"), `sell`, `loan` (the linked loan with `equity`), `history`, `photo` (`status` ready / pending / none, `kind` cutout / photo / map / silhouette / outline, `url`, `credit`, `pin`), `notes`, `details`; a vehicle's `specs` / `safety` / `vin_masked` / `records`, a property's `facts`. A pending picture starts its background fetch |
+| `GET /api/manual/<id>/detail` | The car / property page: `value` (amount, basis line, change since the last check), `table` (Carfax's three figures / Redfin's estimate and last sold, `empty`: "not checked yet" / "no estimate"), `sell`, `loan` (the linked loan with `equity`; `synced` says whether it's a bank's or a manual one), `history`, `photo` (`status` ready / pending / none, `kind` cutout / photo / map / silhouette / outline, `url`, `credit`, `pin`), `notes`, `details`; a vehicle's `specs` / `safety` / `vin_masked` / `records`, a property's `facts`. A pending picture starts its background fetch |
 | `GET /api/images/<file>` | A cached picture from `data/images/` (16 hex characters `.png` / `.jpg`, nothing else), `Cache-Control: private, max-age=86400`; 404 when there's none |
 
 `/api/status`, `/api/link_token`, `/api/link_token/update`, `/api/exchange` and `/api/reconnected` are unchanged.
@@ -1080,7 +1223,8 @@ finance restore --force ~/Backups/hermes-finance-backup-2026-10-23.db   # replac
 ```
 
 A backup (`finance backup`, or Settings → Data → **Download backup**: the same file) is a consistent copy of
-`finance.db` with every credential taken out: bank access tokens, the built-in login, MCP tokens. It never holds the
+`finance.db` with every credential taken out: bank access tokens, the session IDs of European bank consents, the
+built-in login, MCP tokens. It never holds the
 secrets file, Alpaca's key file or the cached pictures (`data/images/`). `finance restore` checks the backup first
 (SQLite's integrity check, a hermes-finance schema no newer than the code), refuses to replace a database that holds
 data without `--force`, moves the old database aside (`finance.db.<timestamp>.pre-restore`, never deleted), runs the
@@ -1090,7 +1234,6 @@ keys `finance doctor` says are missing. Everything, step by step: [Backup and re
 ## Security notes
 
 The full model is in [Security](security.md). In short:
-
 
 - `data/` is 0700. `finance.db` (and its WAL files), `tokens.backup.jsonl` and `tokens.pending.jsonl` are 0600.
   `data/` is gitignored.
@@ -1112,7 +1255,7 @@ The full model is in [Security](security.md). In short:
   revoked at Plaid, and no recovery record can restore it as a connection.
 - Output and logs are passed through a redactor (the secret plus anything shaped like an
   access/public token). Plaid request/response bodies are never logged.
-- The web server binds loopback only. It accepts `Host: 127.0.0.1/localhost:<port>` (or a configured
+- By default the web server binds loopback only ([other access modes](security.md#access-modes)). It accepts `Host: 127.0.0.1/localhost:<port>` (or a configured
   tailnet `--public-url` host from an allowed Tailscale user), same-origin requests, and JSON POSTs.
   That blocks CSRF and DNS rebinding from other sites.
 

@@ -75,9 +75,11 @@ def test_account_filter_matches_a_manual_account_by_its_id(two_accounts, conn):
     page = get(conn, account=t["manual_account"])
     assert ids(page) == [t["manual_row"]] and page["total"] == 1
     assert page["rows"][0]["account_name"] == "Test Card"
-    # unknown accounts match nothing (no error: the page shows "Nothing matches")
-    assert get(conn, account="manual:9999")["total"] == 0
-    assert get(conn, account="nope")["total"] == 0
+    # unknown accounts are refused (v0.9 #47: "that account isn't connected any more, or has no transactions")
+    with pytest.raises(api.ApiError, match="isn't connected"):
+        get(conn, account="manual:9999")
+    with pytest.raises(api.ApiError, match="isn't connected"):
+        get(conn, account="nope")
 
 
 def test_account_composes_with_kind_bank_category_q_and_window(two_accounts, conn):
@@ -98,29 +100,33 @@ def test_account_composes_with_kind_bank_category_q_and_window(two_accounts, con
     assert page["days"]["2026-10-09"] == {"count": 1, "total": 22.40}
 
 
+def _accounts_view(facets):
+    return [(a["id"], a["name"], a["mask"], a["institution"], a["count"]) for a in facets]
+
+
 def test_account_facets_ignore_the_account_picks_but_follow_the_rest(two_accounts, conn):
     t = two_accounts
     facets = get(conn, facets="1")["facets"]["accounts"]
-    assert facets == [
-        {"account_id": "acc_chk", "name": "Checking", "mask": "1234", "institution": "Chase", "count": 3},
-        {"account_id": "acc_nova", "name": "Nova Checking", "mask": "9876", "institution": "Nova", "count": 2},
-        {"account_id": t["manual_account"], "name": "Test Card", "mask": None, "institution": "TestBank", "count": 1},
+    assert _accounts_view(facets) == [
+        ("acc_chk", "Checking", "1234", "Chase", 3),
+        ("acc_nova", "Nova Checking", "9876", "Nova", 2),
+        (t["manual_account"], "Test Card", None, "TestBank", 1),
     ]
     # picking an account does not zero the others' counts (so another can be added)
     picked = get(conn, account="acc_chk", facets="1")["facets"]["accounts"]
-    assert picked == facets
+    assert _accounts_view(picked) == _accounts_view(facets)
     # ...but the rest of the filters do narrow them
     spend = get(conn, account="acc_chk", kind="spend", facets="1")["facets"]["accounts"]
-    assert spend == [
-        {"account_id": "acc_chk", "name": "Checking", "mask": "1234", "institution": "Chase", "count": 2},
-        {"account_id": "acc_nova", "name": "Nova Checking", "mask": "9876", "institution": "Nova", "count": 2},
-        {"account_id": t["manual_account"], "name": "Test Card", "mask": None, "institution": "TestBank", "count": 1},
+    assert _accounts_view(spend) == [
+        ("acc_chk", "Checking", "1234", "Chase", 2),
+        ("acc_nova", "Nova Checking", "9876", "Nova", 2),
+        (t["manual_account"], "Test Card", None, "TestBank", 1),
     ]
     by_cat = get(conn, category="Entertainment", facets="1")["facets"]["accounts"]
-    assert by_cat == [
-        {"account_id": "acc_chk", "name": "Checking", "mask": "1234", "institution": "Chase", "count": 0},
-        {"account_id": "acc_nova", "name": "Nova Checking", "mask": "9876", "institution": "Nova", "count": 1},
-        {"account_id": t["manual_account"], "name": "Test Card", "mask": None, "institution": "TestBank", "count": 0},
+    assert _accounts_view(by_cat) == [
+        ("acc_chk", "Checking", "1234", "Chase", 0),
+        ("acc_nova", "Nova Checking", "9876", "Nova", 1),
+        (t["manual_account"], "Test Card", None, "TestBank", 0),
     ]
 
 

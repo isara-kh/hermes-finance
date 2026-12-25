@@ -9,7 +9,7 @@ import json
 import shutil
 import socket
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -121,7 +121,7 @@ def seed_connected(path: Path, revoked: bool = False) -> None:
             conn.execute("INSERT INTO accounts (account_id, item_id, name, mask, type, subtype, current_balance, "
                          "available_balance, iso_currency, updated_at, conn_id) VALUES ('simplefin:CON-1:ACT-1', "
                          "'simplefin:CON-1', 'Ally Savings', '8841', 'depository', 'savings', 1150.25, 1150.25, 'USD', "
-                         "?, 'CON-1')", ("2026-11-12T07:11:00Z" if revoked else "2026-11-15T07:11:00Z",))
+                         "?, 'CON-1')", ("2026-11-12T12:00:00Z" if revoked else "2026-11-15T07:11:00Z",))
             conn.execute("INSERT INTO transactions (transaction_id, account_id, item_id, date, name, merchant_name, "
                          "amount, pending, removed, first_seen_at, updated_at, source) VALUES ('simplefin:CON-1:T1', "
                          "'simplefin:CON-1:ACT-1', 'simplefin:CON-1', '2026-11-02', 'Grocery store', 'Grocery store', "
@@ -154,7 +154,7 @@ def test_the_chooser_at_both_widths_and_both_themes(chrome, site, theme, width):
           logo: Boolean(w.querySelector('.ia img')) || T(w.querySelector('.ia'))})),
         slot: T(sheet.querySelector('.way-slot, .slotm'))}; })()""")
     assert got["title"] == "Link a bank or card"
-    assert got["lead"] == "Pick how this bank connects. You can use both."
+    assert got["lead"] == "Pick how this bank connects. You can use more than one."
     assert [w["name"] for w in got["ways"]] == ["Plaid", "SimpleFIN"]
     assert got["ways"][0]["go"] == "Continue with Plaid" and got["ways"][1]["go"] == "Continue with SimpleFIN"
     assert "Most US banks" in got["ways"][0]["strengths"][0]
@@ -303,6 +303,44 @@ def test_the_confirm_sheet_shows_every_type_so_a_wrong_guess_can_be_fixed_or_ski
     by_key = {a["key"]: a for a in posted[0]["accounts"]}
     assert by_key["CON-1:ACT-1"] == {"key": "CON-1:ACT-1", "type": "investment", "add": True}
     assert by_key["CON-1:ACT-2"]["add"] is False and by_key["CON-1:ACT-2"].get("type") is None
+
+
+def payload_without_connections():
+    """Issue #73: no connections, each account names its own bank."""
+    noon = int(datetime(TODAY.year, TODAY.month, TODAY.day, 12, tzinfo=timezone.utc).timestamp())
+    def account(n, bank, name, what):
+        return {"id": f"A-{n}", "name": name, "currency": "USD", "balance": f"{n}10.00", "balance-date": noon,
+                "org": {"name": bank, "id": bank.upper().replace(" ", "_")},
+                "transactions": [{"id": f"T-{n}", "posted": noon, "transacted_at": noon, "amount": f"-{n}.25", "description": what}]}
+    return {"errors": [], "accounts": [account(1, "Nova Bank", "Everyday", "Synthetic Cafe"),
+                                       account(2, "Harbour Bank", "Rainy Day", "Synthetic Ferry"),
+                                       account(3, "Nova Bank", "Household", "Synthetic Water")]}
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_a_provider_without_connections_shows_each_bank(chrome, site, width, monkeypatch):
+    monkeypatch.setattr(simplefin, "urllib_transport", Bridge(200, payload_without_connections()))
+    monkeypatch.setattr(simplefin.socket, "getaddrinfo", PUBLIC)
+    go(chrome, site, width, "dark")
+    connect_to_the_confirm_sheet(chrome)
+    got = chrome.js("""(() => { const T = (e) => (e ? e.textContent.replace(/\\s+/g, ' ').trim() : null);
+      const s = document.getElementById('sheet'), out = [];
+      for (const e of s.querySelectorAll('.gh, .sf-acct')) {
+        if (e.classList.contains('gh')) out.push([T(e)]); else out[out.length - 1].push(T(e.querySelector('.nm')));
+      }
+      return {sub: T(s.querySelector('.filec .grow > span')), banks: out}; })()""")
+    assert got == {"sub": "2 banks · 3 accounts found",
+                   "banks": [["Nova Bank", "Everyday", "Household"], ["Harbour Bank", "Rainy Day"]]}
+    shot(chrome, f"simplefin-confirm-banks-{width}-dark.png")
+    chrome.js("[...document.querySelectorAll('#sheet .btn.w')].find((b) => b.textContent.startsWith('Add ')).click()")
+    chrome.js("""new Promise((res, rej) => { const t0 = Date.now(); const tick = () => {
+      if (document.body.textContent.includes('SimpleFIN connected')) res(1);
+      else if (Date.now() - t0 > 20000) rej(new Error('not connected')); else setTimeout(tick, 50); }; tick(); })""")
+    go(chrome, site, width, "dark", page="transactions")
+    rows = chrome.js("""[...document.querySelectorAll('#page tr')].filter((r) => r.textContent.includes('Synthetic '))
+      .map((r) => [r.querySelector('.mt .t').textContent, r.querySelector('.only-m').textContent.split(' · ').pop()])""")
+    assert sorted(rows) == [["Synthetic Cafe", "Nova Bank"], ["Synthetic Ferry", "Harbour Bank"], ["Synthetic Water", "Nova Bank"]]
+    assert not chrome.problems()
 
 
 @pytest.mark.parametrize("width", [390, 1280])

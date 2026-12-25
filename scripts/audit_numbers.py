@@ -68,6 +68,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -568,6 +569,7 @@ ASSET_DOM = r"""(() => {
   return {title: T(document.getElementById('title')), big: head && T(head.querySelector('.big')), line: head && T(head.querySelector('.sub')),
     table: [...document.querySelectorAll('#page .vd-vt tr')].map((r) => ({label: T(r.cells[0]), value: T(r.cells[1])})),
     equity: eq && T(eq.querySelector('.big')), legend: eq ? [...eq.querySelectorAll('.vd-legend b')].map(T) : [],
+    why: eq && T(eq.querySelector('.vd-why')), carried: eq && T(eq.querySelector('.vd-carried')),
     no_loan: [...document.querySelectorAll('#page .card')].some((c) => /& equity$/.test(T(c.querySelector('h3 .ttl')) || '')
       && c.querySelector('.msgbox')),
     checks: T((cardBy('Value history') || document.createElement('i')).querySelector('h3 small')),
@@ -587,6 +589,8 @@ SETTINGS_DOM = DOM_COMMON + r"""
     fill: m.querySelector('i') ? m.querySelector('i').offsetWidth / m.offsetWidth : null} : null);
   const slots = conn && [...conn.querySelectorAll('.srow')].find((r) => (r.querySelector('.grow > b') || {}).textContent === 'Plaid connections');
   return {
+    totals: [...document.querySelectorAll('#page .actgroup')].map((g) => ({state: g.dataset.state,
+      says: Number(g.querySelector('.gh').textContent.split('·').pop()), ids: [...g.querySelectorAll('.actrow')].map((r) => r.dataset.account)})),
     slotn: slots && slots.querySelector('.slotn') ? slots.querySelector('.slotn').textContent : null,
     slotline: slots ? [...slots.querySelectorAll('.grow > span')].map((x) => x.textContent).find((t) => / used/.test(t)) || null : null,
     slotbar: bar(slots && slots.querySelector('.meter')),
@@ -600,7 +604,23 @@ SETTINGS_DOM = DOM_COMMON + r"""
 })()"""
 
 
-def read_dom(base: str, assets: list[int] = ()) -> dict:
+FORECAST_DOM = """(() => {
+  document.querySelector('.rp-inflow-manager > summary')?.click();
+  const heading = [...document.querySelectorAll('.rp-body h3 .ttl')].find(t => t.textContent === 'Expected inflows');
+  const card = heading?.closest('.card');
+  return {
+    total: card?.querySelector('.rp-tot b')?.innerText ?? null,
+    projected: [...(card?.querySelectorAll('.rp-event-planned') || [])].map(row =>
+      [row.querySelector('b').innerText, row.querySelector('.amt').innerText]),
+    received: Object.fromEntries([...document.querySelectorAll('.rp-inflow-manager[open] [id^="rp-plan-unmatch-"]')].map(button => {
+      const figures = button.closest('.rp-plan-row').querySelectorAll('.rp-inflow-comparison .rp-inflow-figure');
+      return [button.id.slice('rp-plan-unmatch-'.length), figures[1]?.innerText ?? null];
+    })),
+  };
+})()"""
+
+
+def read_dom(base: str, assets: list[int] | tuple[int, ...] = (), *, forecast: bool = False) -> dict:
     out = {}
     with Chrome() as b:
         b.size(1440, 900)
@@ -644,6 +664,11 @@ def read_dom(base: str, assets: list[int] = ()) -> dict:
         out["overview-custom"] = b.js(DOM_COMMON + "\n" + DOM["overview"])
         out["overview-custom"]["problems"] = b.problems()
         b.js("localStorage.removeItem('hf.networth.mode')")
+        if forecast:
+            b.goto(f"{base}/?audit={time.time():.3f}#/reports?view=forecast")
+            b.settle()
+            out["forecast"] = b.js(FORECAST_DOM)
+            out["forecast"]["problems"] = b.problems()
     return out
 
 
@@ -664,6 +689,71 @@ def run_cli(db: Path, *argv: str) -> dict:
 
 
 # --- independent re-computations ----------------------------------------------------------------------------------
+
+def left_out(db: Path | None, section: str | None = None) -> set[str]:
+    """Issue #47: the account ids the saved settings leave out, read from the file: hidden everywhere (and a SimpleFIN copy
+    counted once), plus, for a section, the ones left out of it. Net worth's All has no list of its own."""
+    if db is None:
+        return set()
+    conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+    try:
+        keys = ["excluded_accounts", *([f"left_out.{section}"] if section else [])]
+        return {x for k in keys for (v,) in conn.execute("SELECT value FROM settings WHERE key = ?", (k,)) for x in json.loads(v)}
+    finally:
+        conn.close()
+
+
+def current_accounts(db: Path) -> dict[str, str]:
+    """{account id: its group} of every account net worth can count, from the file: a connected bank's, a manual one not
+    archived, Alpaca's while ACTIVE."""
+    conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+    try:
+        out = {r[0]: TYPE_GROUP[r[1]] for r in conn.execute("SELECT a.account_id, a.type FROM accounts a JOIN items i ON "
+                                                            "i.item_id = a.item_id WHERE i.removed_at IS NULL") if r[1] in TYPE_GROUP}
+        out.update((f"manual:{r[0]}", KIND_GROUP[r[1]]) for r in conn.execute("SELECT id, kind FROM manual_accounts WHERE archived_at IS NULL"))
+        last = conn.execute("SELECT status FROM alpaca_snapshots WHERE counted = 1 ORDER BY date DESC LIMIT 1").fetchone()
+        return out | ({"alpaca:live": "investments"} if last and last[0] == "ACTIVE" else {})
+    finally:
+        conn.close()
+
+
+def month_flow(con: sqlite3.Connection, month: str, left: set[str]) -> tuple[float, float]:
+    """(income, spending) of a month, summed from the transactions of every account not in `left`."""
+    income = spending = 0.0
+    for aid, amount, is_income, is_transfer in con.execute("SELECT account_id, amount, is_income, is_transfer FROM v_transactions "
+                                                           "WHERE month = ?", (month,)):
+        if aid not in left and not is_transfer:
+            income, spending = (income - amount, spending) if is_income else (income, spending + amount)
+    return r2(income), r2(spending)
+
+
+def goals_net(ov: dict, db: Path | None, skip: dict[str, set[str]]) -> float:
+    """This month's income - spending on the accounts Goals counts: the Overview's, unless Spending counts others."""
+    if db is None or skip["goals"] == skip["spending"]:
+        return ov["cashflow"]["months"][-1]["net"]
+    con = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+    try:
+        income, spending = month_flow(con, ov["month"], skip["goals"])
+        return r2(income - spending)
+    finally:
+        con.close()
+
+
+def bills_without(db: Path, left: set[str]) -> list[dict]:
+    """The recurring items a file has when the accounts in `left` never charged anything: `finance bills` on a copy with
+    their charges gone and no account left out, so the app's own way of leaving one out takes no part in it."""
+    with tempfile.TemporaryDirectory(prefix="audit-bills-") as tmp:
+        copy = Path(tmp) / "finance.db"
+        src, dst = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True), sqlite3.connect(copy)
+        src.backup(dst)
+        src.close()
+        dst.execute("DELETE FROM settings WHERE key IN ('excluded_accounts', 'hidden_accounts', 'duplicate_accounts') "
+                    "OR key LIKE 'left_out.%'")
+        dst.executemany("UPDATE transactions SET removed = 1 WHERE account_id = ?", [(x,) for x in left])
+        dst.commit()
+        dst.close()
+        return run_cli(copy, "bills", "--next", "730d")["items"]
+
 
 def amortize(balance: float, apr: float | None, monthly: float | None) -> tuple[int | None, str]:
     """Payments left, re-computed month by month in cents (the loan form's rule, written again here)."""
@@ -713,6 +803,36 @@ def parse_axis(label: str) -> float | None:
     return -v if m.group(1) else v
 
 
+def check_forecast_inflows(A: Audit, data: dict, plans: list[dict], dom: dict) -> None:
+    A.sect("Forecast: planned inflows")
+    start, end = (data["horizon"][k] for k in ("start", "end"))
+    accounts = {a["account_id"] for a in data["accounts"]}
+    managed = {p["id"]: p for p in data["planned_inflows"]}
+    expected = sum(e["amount"] for e in data["events"] if e["kind"] == "paycheck")
+    projected_rows = []
+    for plan in plans:
+        label = plan["label"]
+        matched = bool(plan.get("matched_transaction_id"))
+        projects = (not matched and plan["account_id"] in accounts and plan["currency"] == data["currency"]
+                    and start <= plan["date"] <= end)
+        want = [plan["amount"]] if projects else []
+        expected += sum(want)
+        if projects:
+            projected_rows.append((label, plan["amount"]))
+        name = f"Forecast: {label} is {'projected' if projects else 'not projected'}"
+        A.eq(name, [e["amount"] for e in data["events"] if e["kind"] == "planned_inflow" and e["source"] == plan["id"]], want)
+        if matched:
+            actual = managed.get(plan["id"], {}).get("match") or {}
+            A.eq(f"Forecast: {label} linked transaction", actual.get("transaction_id"), plan["matched_transaction_id"])
+            A.eq(f"Forecast: {label} posted deposit", money(dom["received"].get(plan["id"])), actual.get("amount"))
+    rendered = [(label, money(amount)) for label, amount in dom["projected"]]
+    A.eq("Forecast: planned rows on screen", sorted(rendered, key=lambda row: (row[0], row[1] or 0)), sorted(projected_rows))
+    A.eq("Forecast: expected inflows total in API", data["expected"]["in"], expected)
+    A.eq("Forecast: expected inflows total on screen", money(dom["total"]), expected)
+    A.eq("Forecast: available = opening + projected inflows - expected out", data["available"],
+         data["opening"]["balance"] + expected - data["expected"]["out"])
+
+
 # --- the audit ------------------------------------------------------------------------------------------------------
 
 def audit(base: str, db: Path | None = None, log=None) -> Audit:
@@ -727,9 +847,13 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     rec = S.get("/api/recurring")
     inv = S.get("/api/investments")
     settings = S.get("/api/settings")
+    plans = settings.get("reports_planned_inflows", [])
     assets = [m["id"] for m in acc["manual"] if not m["archived_at"] and m["kind"] in ("vehicle", "property")]
+    # #47: a section's figures are its own accounts' (`gone`: hidden from every one of them)
+    gone = left_out(db)
+    skip = {s: left_out(db, s) for s in ("spending", "budgets", "bills", "goals", "investments", "transactions")}
     details = {i: S.get(f"/api/manual/{i}/detail") for i in assets}
-    dom = read_dom(base, assets)
+    dom = read_dom(base, assets, forecast=bool(plans))
     for page, d in dom.items():
         if page != "panel":
             A.sect(f"page {page}: loads cleanly")
@@ -745,22 +869,28 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     nw = acc["net_worth"]
     plaid_assets = sum(a["current"] or 0 for i in nw["institutions"] for a in i["accounts"] if a["type"] in ("depository", "investment"))
     plaid_debts = sum(a["current"] or 0 for i in nw["institutions"] for a in i["accounts"] if a["type"] in ("credit", "loan"))
-    live = [m for m in acc["manual"] if not m["archived_at"]]
+    live = [m for m in acc["manual"] if not m["archived_at"] and f"manual:{m['id']}" not in gone]
     held = on_card_ids(acc)   # loans held on a credit card: in their card's balance, never counted on their own
     own = plaid_assets + sum(m["balance"] for m in live if not m["liability"])
     owe_accounts = plaid_debts + sum(m["balance"] for m in live if m["liability"] and m["id"] not in held)
     A.eq("own = banks + manual assets + investments + vehicles/property (sum of every asset account)", nw["assets"], own)
-    owe = debt["total"]
+    # what net worth owes and Loans & debt doesn't list: the debts left out of that section only (#47)
+    aside = sum(a["current"] or 0 for i in nw["institutions"] for a in i["accounts"]
+                if a["type"] in ("credit", "loan") and a["account_id"] in skip["investments"]) \
+        + sum(m["balance"] for m in live if m["liability"] and f"manual:{m['id']}" in skip["investments"])
+    listed, owe = debt["total"], debt["total"] + aside
     # TASK-22: a card payment in transit counts as paid (the net's debts are lower by it; accounts keep the banks' balances)
     transit = r2(sum(e["amount"] for e in nw.get("in_transit") or []))
     if transit:
         A.eq("Overview API payments in transit = Accounts API (TASK-22)", ov["net_worth"].get("in_transit"), nw["in_transit"])
-    A.eq("owe = Loans & debt total (less payments in transit)", nw["debts"], owe - transit)
-    A.eq("Loans & debt total = cards + loans + other (a loan held on a card counted in the card)", owe,
+    seen_transit = [e for e in nw.get("in_transit") or [] if not {e["card_id"], e["from_account"].get("id")} & skip["investments"]]
+    listed_transit = r2(sum(e["amount"] for e in seen_transit))
+    A.eq("owe = Loans & debt total (less payments in transit, plus the debts only it leaves out)", nw["debts"], owe - transit)
+    A.eq("Loans & debt total = cards + loans + other (a loan held on a card counted in the card)", listed,
          sum(c["balance"] for c in debt["cards"]) + sum(l["balance"] for l in debt["loans"]
                                                     if not (l["manual"] and l["id"] in held))
          + sum(o["balance"] for o in debt["other"]))
-    A.eq("Loans & debt total = every liability account", owe, owe_accounts)
+    A.eq("Loans & debt total = every liability account it counts", listed, owe_accounts - aside)
     A.eq("net worth = own - owe", nw["net"], own - owe + transit)
     A.eq("Overview API net worth = Accounts API", ov["net_worth"]["net"], nw["net"])
     # whole-dollar figures are compared with the exact value within $0.50 (the page rounds half up: $812.50 is $813)
@@ -779,13 +909,14 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
          sum(money(g["total"]) for g in dom["accounts"]["groups"] if g["total"]) + transit, nw["net"])
     # TASK-22f (decision a): the tile counts each payment in transit as paid too, so it never contradicts net worth's Owe
     A.eq("Overview API Loans & debt tile total = Loans & debt total less payments in transit (TASK-22f)",
-         [ov["debt"]["total"], ov["debt"].get("reported")], [owe - transit, owe])
-    A.eq("Overview Loans & debt tile = Loans & debt total less payments in transit (= Owe)", money(dom["overview"]["debt"]["big"]),
-         owe - transit)
+         [ov["debt"]["total"], ov["debt"].get("reported")], [listed - listed_transit, listed])
+    A.eq("Overview Loans & debt tile = Loans & debt total less payments in transit", money(dom["overview"]["debt"]["big"]),
+         listed - listed_transit)
     lines = [transit_ui(e) for e in nw.get("in_transit") or []]   # (the audit reads the pages in All)
     A.eq("sidebar: a 'payment in transit · counted once' line for each (TASK-22f)", dom["overview"].get("side_transit"), lines)
     A.eq("Overview Net worth tile: its payment in transit lines", (dom["overview"]["worth"] or {}).get("transit"), lines)
-    A.eq("Overview Loans & debt tile: the same lines", (dom["overview"]["debt"] or {}).get("transit"), lines)
+    A.eq("Overview Loans & debt tile: the same lines", (dom["overview"]["debt"] or {}).get("transit"),
+         [transit_ui(e) for e in seen_transit])
     A.eq("Accounts Net worth: each payment in transit's box: its line, where it left from and net worth counted twice",
          dom["accounts"].get("transit"),
          [[transit_ui(e), f"Left {e['from_account']['name']}{' ••' + e['from_account']['mask'] if e['from_account']['mask'] else ''} on "
@@ -799,11 +930,11 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
          [(e["transaction_id"], f"{money_text(e['amount'])} payment on its way from {e['from_account']['name']}")
           for e in nw.get("in_transit") or []])
     if dom["debt"].get("total"):
-        A.eq("Loans & debt page Total owed = Loans & debt total", money(dom["debt"]["total"]), owe)
+        A.eq("Loans & debt page Total owed = Loans & debt total", money(dom["debt"]["total"]), listed)
     else:
-        A.eq("Loans & debt page says 'Nothing owed' only when nothing is owed", owe, 0.0)
+        A.eq("Loans & debt page says 'Nothing owed' only when nothing is owed", listed, 0.0)
 
-    check_worth_modes(A, ov, acc, debt, dom, cli, settings, S.fresh("/api/settings"), db)
+    check_worth_modes(A, ov, acc, owe, dom, cli, settings, S.fresh("/api/settings"), db)
     check_on_card(A, acc, debt, dom, db, cli)
     check_values(A, acc, dom, db, cli)
     check_details(A, acc, details, dom, db)
@@ -814,8 +945,11 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     capped = [c for c in bp["categories"] if c["cap"] is not None]
     end = f"{month}-{31:02d}"
     rec_due: dict[str, float] = {}
+    # a section that counts other accounts than Bills does has other bills due (#47)
+    items_of = lambda s: rec["items"] if not db or skip[s] == skip["bills"] else bills_without(db, skip[s])  # noqa: E731
+    due_items = {s: items_of(s) for s in ("budgets", "spending")}
     if month == today.isoformat()[:7]:
-        for r in rec["items"]:
+        for r in due_items["budgets"]:
             if r["cadence"] in PERIODIC and today.isoformat() <= r["next_expected"] <= end and not r["paid_this_month"]:
                 rec_due[r["category"]] = rec_due.get(r["category"], 0) + r["amount"]
     # polish P2E: a group with a budget of its own is ONE budget: its amount (read from the database), and every spending
@@ -1031,7 +1165,22 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
         offset += 500
         if offset >= page["total"]:
             break
-    A.eq("month total = sum of the Transactions list (not Income, not Transfers)", s["mtd"], sum(r["amount"] for r in rows))
+    # the list and Spending may each leave out accounts the other counts: their charges, from the file (#47)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True) if db else None
+    if con:
+        both = month_flow(con, month, skip["spending"] | skip["transactions"])[1]
+        off_list = month_flow(con, month, skip["spending"])[1] - both
+        off_total = month_flow(con, month, skip["transactions"])[1] - both
+        flow = ov["cashflow"]["months"][-1]
+        A.eq("cash flow this month = the file's income and spending", [flow["income"], flow["spending"]], list(month_flow(con, month, skip["spending"])))
+        spent = spend_with_splits(con, month, skip["budgets"])
+        A.eq("Budgets page: each category's spend = the file's, less the accounts Budgets leaves out",
+             sorted((c["category"], c["spend"]) for c in bp["categories"] if c["spend"]), sorted((k, v) for k, v in spent.items() if v))
+        con.close()
+    else:
+        off_list = off_total = 0.0
+    A.eq("month total = sum of the Transactions list (not Income, not Transfers), each with its own accounts left out",
+         s["mtd"], sum(r["amount"] for r in rows) + off_list - off_total)
     A.eq("Transactions list count = its total", len(rows), page["total"])
     if cli:
         A.eq("month total = finance spend --month", cli["spend"]["total"], s["mtd"])
@@ -1096,24 +1245,37 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
         offset += 500
         if offset >= page["total"] or (page["rows"] and page["rows"][-1]["date"] < lookback):
             break
+    off_bills = set()   # the charges of the accounts Bills leaves out
+    if db and skip["bills"]:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        off_bills = {t for t, a in con.execute("SELECT transaction_id, account_id FROM transactions") if a in skip["bills"]}
+        con.close()
     for r in rec["items"]:
         if r["status"] != "late":
             continue
         tk = tokens(r["merchant"])
-        paid = [t for t in recent if t["amount"] > 0 and t["date"] > r["last_date"] and not t["is_transfer"]
+        paid = [t for t in recent if t["amount"] > 0 and t["transaction_id"] not in off_bills
+                and t["date"] > r["last_date"] and not t["is_transfer"]
                 and tokens(t["merchant_name"], t["name"]) & tk
                 and (r.get("variable") or abs(t["amount"] - r["amount"]) <= 0.05 * r["amount"])]   # (TASK-21: any amount)
         A.eq(f"{r['merchant']} is late: no rename-aware charge of the same amount since {r['last_date']}",
              [f"{t['date']} {t['merchant']} {t['amount']}" for t in paid], [])
     late_ok = [r for r in rec["items"] if r["status"] == "late"]
     A.ok("rename-aware lateness checked for every late item", True, got=len(late_ok), want="all")
-    due = sorted((r["merchant"], r["amount"]) for r in rec["items"] if r["cadence"] in PERIODIC
+    if db and skip["bills"]:
+        A.eq("Recurring items = the bills of a file without the accounts Bills leaves out",
+             sorted((r["merchant"], r["amount"], r["next_expected"]) for r in rec["items"]),
+             sorted((r["merchant"], r["amount"], r["next_expected"]) for r in bills_without(db, skip["bills"])))
+    due = sorted((r["merchant"], r["amount"]) for r in due_items["spending"] if r["cadence"] in PERIODIC
                  and today.isoformat() <= r["next_expected"] <= end and not r["paid_this_month"])
     A.eq("bills due = Recurring items expected today..month end and not paid", sorted((x["merchant"], x["amount"]) for x in p["bills_due"]), due)
 
     # --- investments ---
     A.sect("investments")
     A.eq("total = sum of accounts", inv["total"], sum(a["value"] for a in inv["accounts"]))
+    if db:
+        A.eq("the accounts = every investment account not left out (from the file)", sorted(a["id"] for a in inv["accounts"]),
+             sorted(k for k, g in current_accounts(db).items() if g == "investments" and k not in skip["investments"]))
     by_acct: dict[str, float] = {}
     for h in inv["holdings"]:
         by_acct[h["account_id"]] = by_acct.get(h["account_id"], 0) + h["value"]
@@ -1203,7 +1365,11 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
     if dom["overview"]["flow"]:
         A.eq("Overview 'saved' / 'more out than in' = income - spending", money(dom["overview"]["flow"]), abs(cm["income"] - cm["spending"]), tol=0.5)
 
-    check_batch_c(A, S, ov, acc, bp, rec, inv, dom, db)
+    if plans:
+        # an account left out of Spending has no planned inflow on the page (#47)
+        shown = [p for p in plans if p["account_id"] not in skip["spending"]]
+        check_forecast_inflows(A, S.get("/api/reports/forecast"), shown, dom["forecast"])
+    check_batch_c(A, S, ov, acc, bp, rec, inv, dom, db, skip)
     check_bills_task21(A, S, ov, bp, rec, dom, db, cli)  # TASK-19
     # --- TASK-18: the Settings page ---
     A.sect("Settings page figures")
@@ -1211,7 +1377,7 @@ def audit(base: str, db: Path | None = None, log=None) -> Audit:
 
     # --- every percentage shown ---
     A.sect("every percentage in the DOM")
-    check_percentages(A, dom, ov, bp, debt, inv, acc, S.get("/api/goals"))
+    check_percentages(A, dom, ov, bp, debt, inv, acc, S.get("/api/goals"), gone, goals_net(ov, db, skip))
 
     # --- axes ---
     A.sect("chart axes")
@@ -1236,11 +1402,12 @@ def name_key(s: str | None) -> str:
     return re.sub(r"\s+", " ", (s or "").replace("\ufffd", "").replace("\u00a0", " ")).strip()
 
 
-def pct_want(p: dict, ov: dict, bp: dict, debt: dict, inv: dict, acc: dict, goals: dict | None = None) -> tuple[float | None, str]:
+def pct_want(p: dict, ov: dict, bp: dict, debt: dict, inv: dict, acc: dict, goals: dict | None = None,
+             gone: Iterable[str] = (), net: float | None = None) -> tuple[float | None, str]:
     """What a percentage should be, from the API numbers it's made of: (value, how)."""
     kind, key = p["kind"], p.get("key")
     if kind in ("goal", "goals_tile", "goals_total"):
-        return goal_pct(p, ov, goals or {})
+        return goal_pct(p, ov, goals or {}, net)
     b = bp["budgets"]
     cats = {c["category"]: c for c in bp["categories"]}
     sug = {c["category"]: c for c in bp["suggestions"]["categories"]}
@@ -1280,7 +1447,8 @@ def pct_want(p: dict, ov: dict, bp: dict, debt: dict, inv: dict, acc: dict, goal
         return g["util"], "card balances / card limits"
     if kind == "accounts_cards_util":
         plaid = [a for i in acc["net_worth"]["institutions"] for a in i["accounts"] if a["type"] == "credit" and a["limit"]]
-        man = [m for m in acc["manual"] if m["kind"] == "credit_card" and m["credit_limit"] and not m["archived_at"]]
+        man = [m for m in acc["manual"] if m["kind"] == "credit_card" and m["credit_limit"] and not m["archived_at"]
+               and f"manual:{m['id']}" not in gone]
         lim = sum(a["limit"] for a in plaid) + sum(m["credit_limit"] for m in man)
         used = sum(a["current"] or 0 for a in plaid) + sum(m["balance"] for m in man)
         return used / lim * 100, "card balances / limits (Accounts)"
@@ -1352,7 +1520,7 @@ def change_pct(inv: dict, rng: str) -> tuple[float | None, str]:
     return abs(ch["pct"]), "change / value at the start of the range (the API's: other accounts at the ends, same accounts only)"
 
 
-def goal_pct(p: dict, ov: dict, goals: dict) -> tuple[float | None, str]:
+def goal_pct(p: dict, ov: dict, goals: dict, net: float | None = None) -> tuple[float | None, str]:
     """TASK-19: a goal card's ring (its % floored, as shown), the Goals tile's two lines, the "Saving toward" total."""
     kind, key = p["kind"], p.get("key")
     gs = {str(g["id"]): g for g in goals.get("goals", [])}
@@ -1366,27 +1534,30 @@ def goal_pct(p: dict, ov: dict, goals: dict) -> tuple[float | None, str]:
         return (float(round(t["pct"])), "saved / targets of the Save up goals") if t.get("pct") is not None else (None, "")
     tile = ov.get("goals") or {}
     if key == "monthly" and tile.get("monthly"):
-        net = ov["cashflow"]["months"][-1]["net"]
+        net = ov["cashflow"]["months"][-1]["net"] if net is None else net   # given: on the accounts Goals counts (#47)
         return max(net, 0) / tile["monthly"]["target"] * 100, "this month's income - spending / the monthly target"
     if key == "top" and tile.get("top"):
         return float(math.floor(tile["top"]["pct"])), f"{tile['top']['name']} progress / target, floored"
     return None, ""
 
 
-def spend_with_splits(con: sqlite3.Connection, month: str) -> dict[str, float]:
+def spend_with_splits(con: sqlite3.Connection, month: str, left: set[str]) -> dict[str, float]:
     """Each spending category's spend in `month`, summed again straight from the tables: a split transaction's lines
-    under their own categories, every other transaction under its own."""
+    under their own categories, every other transaction under its own. `left`: the accounts left out (#47)."""
+    off = json.dumps(sorted(left))
     rows = con.execute(
         """SELECT category, SUM(spend) FROM (
              SELECT v.category AS category, v.spend AS spend FROM v_transactions v
              WHERE v.month = ? AND v.is_income = 0 AND v.is_transfer = 0
                AND v.transaction_id NOT IN (SELECT transaction_id FROM transaction_splits)
+               AND v.account_id NOT IN (SELECT value FROM json_each(?))
              UNION ALL
              SELECT c.name, s.amount FROM transaction_splits s
              JOIN transactions t ON t.transaction_id = s.transaction_id AND t.removed = 0
              JOIN categories c ON c.id = s.category_id
-             WHERE substr(t.date, 1, 7) = ? AND c.is_income = 0 AND c.is_transfer = 0)
-           GROUP BY category""", (month, month)).fetchall()
+             WHERE substr(t.date, 1, 7) = ? AND c.is_income = 0 AND c.is_transfer = 0
+               AND t.account_id NOT IN (SELECT value FROM json_each(?)))
+           GROUP BY category""", (month, off, month, off)).fetchall()
     return {r[0]: round(r[1], 2) for r in rows}
 
 
@@ -1564,7 +1735,8 @@ def check_bills_task21(A: Audit, S: "Site", ov: dict, bp: dict, rec: dict, dom: 
         A.eq(f"Recurring {r['merchant']}: the outlier tag", row["tag"], f"{r['outlier']} than usual" if r["outlier"] else None)
 
 
-def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict, inv: dict, dom: dict, db: Path | None) -> None:
+def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict, inv: dict, dom: dict, db: Path | None,
+                  skip: dict[str, set[str]]) -> None:
     today = date.fromisoformat(ov["today"])
     month = ov["month"]
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True) if db else None
@@ -1608,13 +1780,12 @@ def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict,
         A.ok(f"split {r['merchant']} {r['date']}: 2+ lines, each a spending category, same sign as the amount",
              len(r["split"]) >= 2 and all((l["amount"] > 0) == (r["amount"] > 0) for l in r["split"]), got=r["split"])
     if con:
-        want = spend_with_splits(con, month)
+        want = spend_with_splits(con, month, skip["spending"])
         got = {c["category"]: c["spend"] for c in ov["categories"] if c["spend"] or c["category"] in want}
         A.eq("each category's spend = the tables summed again, a split's lines under their own categories",
              sorted((k, v) for k, v in got.items() if v), sorted((k, v) for k, v in want.items() if v))
-        parents = con.execute("SELECT COALESCE(SUM(spend), 0) FROM v_transactions WHERE month = ? AND is_income = 0 "
-                              "AND is_transfer = 0", (month,)).fetchone()[0]
-        A.eq("a split never changes the month's total: spend without the splits = the month total", round(parents, 2),
+        A.eq("a split never changes the month's total: spend without the splits = the month total",
+             month_flow(con, month, skip["spending"])[1],
              ov["summary"]["mtd"])
     A.ok(f"splits checked: {len(splits)} this month", True, got=len(splits))
 
@@ -1624,7 +1795,7 @@ def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict,
         if not c.get("rollover"):
             A.ok(f"{c['category']}: no rollover, the cap is the one set (no base_cap)", "base_cap" not in c, got=c.get("base_cap"))
     prev = add_months(month, -1)
-    last_spend = spend_with_splits(con, prev) if con else {}
+    last_spend = spend_with_splits(con, prev, skip["budgets"]) if con else {}
     for c in rolled:
         base, roll = c["base_cap"], c["rollover"]
         spent_before = last_spend.get(c["category"], 0.0) if con else c["last_month"]
@@ -1651,6 +1822,9 @@ def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict,
     g = S.get("/api/goals")
     balances = {a["account_id"]: a["current"] or 0.0 for i in acc["net_worth"]["institutions"] for a in i["accounts"]}
     balances.update({f"manual:{m['id']}": m["balance"] for m in acc["manual"] if not m["archived_at"]})
+    A.eq("goals: exactly the ones on an account Goals leaves out show no figure", sorted(x["id"] for x in g["goals"] if x.get("excluded_account")),
+         sorted(x["id"] for x in g["goals"] if x["account_id"] in skip["goals"]))
+    net = goals_net(ov, db, skip)
     for x in g["goals"]:
         if x.get("excluded_account"):
             continue                      # the policy leaves its account out of every read: no figure to check
@@ -1659,7 +1833,7 @@ def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict,
                  balances.get(x["account_id"]))
         if x["kind"] == "monthly":
             cur = ov["cashflow"]["months"][-1]
-            A.eq(f"goal {x['name']}: this month's income - spending = the Overview's cash flow net", x["progress"], cur["net"])
+            A.eq(f"goal {x['name']}: this month's income - spending on the accounts Goals counts", x["progress"], net)
             A.eq(f"goal {x['name']}: its month", x["month"], cur["month"])
         if x["kind"] == "payoff" and not x["missing_account"]:
             A.eq(f"goal {x['name']}: paid down = start - what it owes now", x["progress"],
@@ -1695,8 +1869,7 @@ def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict,
     T = dom["overview"].get("goals")
     if T:
         tile = ov.get("goals") or {}
-        want = ov["cashflow"]["months"][-1]["net"] if tile.get("monthly") else tile["top"]["progress"] if tile.get("top") \
-            else ov["cashflow"]["months"][-1]["net"]
+        want = tile["top"]["progress"] if tile.get("top") and not tile.get("monthly") else net
         A.eq("Overview Goals tile figure = the month's income - spending (or the Save up goal closest to done)", money(T["big"]), want)
     else:
         A.ok("Overview Goals tile is on the page", False, got=None, want="the Goals tile")
@@ -1705,7 +1878,10 @@ def check_batch_c(A: Audit, S: "Site", ov: dict, acc: dict, bp: dict, rec: dict,
     snap = con.execute("SELECT * FROM alpaca_snapshots WHERE counted = 1 ORDER BY date DESC LIMIT 1").fetchone() if con else None
     ids = [a["account_id"] for i in acc["net_worth"]["institutions"] for a in i["accounts"] if a["account_id"] == "alpaca:live"]
     inv_acct = next((a for a in inv["accounts"] if a["id"] == "alpaca:live"), None)
-    if snap is not None and snap[2] == "ACTIVE":
+    gone, off = left_out(db), "alpaca:live" in skip["investments"]
+    if snap is not None and snap[2] == "ACTIVE" and off:
+        A.eq("Alpaca: left out of Investments (and of net worth only when hidden)", (len(ids), inv_acct), (int("alpaca:live" not in gone), None))
+    elif snap is not None and snap[2] == "ACTIVE":
         cols = [d[0] for d in con.execute("SELECT * FROM alpaca_snapshots LIMIT 0").description]
         row = dict(zip(cols, snap))
         pos = json.loads(row["positions_json"])
@@ -1830,6 +2006,63 @@ def check_values(A: Audit, acc: dict, dom: dict, db: Path | None, cli: dict) -> 
 CARFAX_ROWS = (("Trade-in", "trade_in"), ("Private sale", "private_sale"), ("Dealer retail", "dealer_retail"))
 
 
+def bank_consents(db: Path) -> tuple[set[str], dict[str, str | None]]:
+    """The Enable Banking accounts whose balance isn't current, from the DB file (read-only): the ones the bank doesn't
+    share any more (no uid), and the shared ones with a carried-forward balance -> the day it was observed (None: not
+    known). It is carried forward until a sync observes it, and again once the consent's deadline has passed (one without
+    a time zone, or that can't be read, counts as passed). Plaid and SimpleFIN accounts are in neither."""
+    conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 29:
+            return set(), {}
+        gone = {r[0] for r in conn.execute("SELECT account_id FROM ais_accounts WHERE uid IS NULL")}
+        # the local date, as the pages show it; a plain date (v30's backfill) has no time to convert
+        seen = "CASE WHEN length(s.booked_as_of) > 10 THEN date(s.booked_as_of, 'localtime') ELSE s.booked_as_of END"
+        old = conn.execute(f"SELECT s.account_id, {seen} FROM ais_balance_state s JOIN accounts a USING (account_id) "
+                           "WHERE s.booked_observed = 0 AND a.current_balance IS NOT NULL" if version > 29 else
+                           "SELECT s.account_id, NULL FROM ais_accounts s JOIN accounts a USING (account_id) "
+                           "WHERE a.current_balance IS NOT NULL").fetchall()
+        if version > 29:   # in v29 every stored balance is in there already
+            old += conn.execute(
+                f"SELECT x.account_id, {seen} FROM ais_accounts x JOIN accounts a USING (account_id) "
+                "LEFT JOIN ais_balance_state s USING (account_id) WHERE a.current_balance IS NOT NULL AND NOT ("
+                "(x.valid_until GLOB '*Z' OR x.valid_until GLOB '*[+-][0-9][0-9]:[0-9][0-9]') "
+                "AND COALESCE(julianday(x.valid_until) > julianday('now'), 0))").fetchall()
+        return gone, {a: day for a, day in old if a not in gone}
+    finally:
+        conn.close()
+
+
+def check_equity(A: Audit, name: str, m: dict, d: dict, page: dict, loan: dict, carried: dict | None = None) -> None:
+    """A car / home with a loan: equity = value - loan, to the cent. No figure, and a line that says why, when the bank
+    reports no balance, when the balance is carried forward (`carried`: bank_consents()'s) or when the two are in
+    different currencies (nothing is converted; issue #67)."""
+    ours, theirs = ((x.get("currency") or d["currency"]).strip().upper() for x in (m, loan))
+    no_balance, old = loan["balance"] is None, loan["id"] in (carried or {})
+    if old:
+        day = carried[loan["id"]]
+        when = f"observed {date.fromisoformat(day):%b} {int(day[8:])}, {day[:4]}" if day else "date unknown"
+    A.eq(f"{name} page: the loan's balance is marked as carried forward exactly when no equity can rest on it",
+         page.get("carried"), f"Carried forward · {when}" if old else None)
+    if no_balance or old or ours != theirs:
+        thing = "car" if m["kind"] == "vehicle" else "home"
+        A.eq(f"{name} page: no equity without a current balance in its own currency (API)",
+             [d["loan"]["equity"], d["loan"]["loan_share"]], [None, None])
+        A.eq(f"{name} page: no equity figure on the page", page.get("equity"), None)
+        A.eq(f"{name} page: it says why there is no equity", page.get("why"), "Equity shows once the balance syncs."
+             if no_balance or ours == theirs
+             else f"The loan is in {theirs} and the {thing} is in {ours}, so equity can't be worked out.")
+        A.eq(f"{name} page: the legend = the loan's balance alone, if there is one",
+             [float(re.sub(r"[^0-9.]", "", x) or "nan") for x in page.get("legend", [])], [] if no_balance else [loan["balance"]])
+        return
+    equity = m["balance"] - loan["balance"]
+    A.eq(f"{name} page: equity = value - linked loan (API)", d["loan"]["equity"], equity)
+    A.eq(f"{name} page: equity on the page (whole dollars) = value - linked loan", money(page.get("equity")), equity, tol=0.5)
+    A.eq(f"{name} page: the legend = the loan's balance and the equity", [money(x) for x in page.get("legend", [])],
+         [loan["balance"], equity])
+
+
 def check_details(A: Audit, acc: dict, details: dict, dom: dict, db: Path | None) -> None:
     """TASK-13b: each car / property page: its value, its value table (= detail() = the stored Carfax / Redfin figures),
     equity = value - the loan LINKED to it (no link: no equity), and its history."""
@@ -1841,6 +2074,10 @@ def check_details(A: Audit, acc: dict, details: dict, dom: dict, db: Path | None
     stored = latest_valuations(db) if db else {}
     counts = valuation_counts(db) if db else {}
     asked = asked_accounts(db) if db else set()
+    gone, carried = bank_consents(db) if db else (set(), {})
+    if db:
+        A.eq("the loan picker offers no loan its bank stopped sharing", sorted(o["id"] for o in acc["loan_options"]
+                                                                              if o["synced"] and o["id"] in gone), [])
     for aid, d in details.items():
         m, page = manual_by_id[aid], dom.get(f"asset-{aid}") or {}
         name = m["name"]
@@ -1873,15 +2110,25 @@ def check_details(A: Audit, acc: dict, details: dict, dom: dict, db: Path | None
         link = m.get("linked_loan_id")
         loan = manual_by_id.get(link) if link else None
         live_loan = loan if loan and loan["kind"] == "loan" and not loan["archived_at"] else None
+        if d["loan_hidden"]:   # hidden from totals (#47): the page says so and nothing else about it
+            A.eq(f"{name} page: nothing of its hidden loan (API)", (d["loan"], m["loan_hidden"]), (None, True))
+            A.eq(f"{name} page: a hidden loan gives no equity, and the page says why",
+                 (page.get("equity"), page.get("legend"), page.get("why")),
+                 (None, [], "Its loan is hidden from totals, so there is no equity to show."))
+            live_loan = None
+        elif m.get("linked_account_id"):   # a synced loan or mortgage (issue #67): its balance is the bank's
+            live_loan = next((o for o in acc["loan_options"] if o["synced"] and o["id"] == m["linked_account_id"]), None)
+            own = next((a["current_balance"] for it in acc["items"] if not it["removed_at"] for a in it["accounts"]
+                        if a["account_id"] == m["linked_account_id"]), None)
+            A.eq(f"{name} page: its synced loan's balance = the account's own (none once the bank stops sharing it)",
+                 live_loan["balance"] if live_loan else None, None if m["linked_account_id"] in gone else own)
+            if m["linked_account_id"] in gone:
+                live_loan = None
         A.eq(f"{name} page: its loan is the one linked to it", d["loan"]["id"] if d["loan"] else None,
              live_loan["id"] if live_loan else None)
         if live_loan:
-            equity = m["balance"] - live_loan["balance"]
-            A.eq(f"{name} page: equity = value - linked loan (API)", d["loan"]["equity"], equity)
-            A.eq(f"{name} page: equity on the page (whole dollars) = value - linked loan", money(page.get("equity")), equity, tol=0.5)
-            A.eq(f"{name} page: the legend = the loan's balance and the equity", [money(x) for x in page.get("legend", [])],
-                 [live_loan["balance"], equity])
-        else:
+            check_equity(A, name, m, d, page, live_loan, carried)
+        elif not d["loan_hidden"]:
             A.ok(f"{name} page: no linked loan, no equity shown", page.get("equity") is None and page.get("no_loan") is True,
                  got=page.get("equity"), want="no equity, 'No loan linked'")
         if db:
@@ -1892,6 +2139,8 @@ def check_details(A: Audit, acc: dict, details: dict, dom: dict, db: Path | None
 
 LEFT_OUT = ("investments", "vehicles", "property", "other_assets")   # the groups the Cash & debts preset leaves out
 TYPE_GROUP = {"depository": "cash", "investment": "investments", "credit": "cards", "loan": "loans"}
+KIND_GROUP = {"bank": "cash", "investment": "investments", "vehicle": "vehicles", "property": "property", "other_asset": "other_assets",
+              "credit_card": "cards", "loan": "loans", "other_liability": "other_debts"}   # a manual account's kind
 
 
 def on_card_ids(acc: dict) -> set[int]:
@@ -2009,15 +2258,16 @@ def check_on_card(A: Audit, acc: dict, debt: dict, dom: dict, db: Path | None, c
          r2(sum(money(n["text"]) or 0 for n in debt_d.get("oncard_notes") or [])), total)
 
 
-def custom_points(db: Path, days: list[str], excluded: set[str]) -> dict[str, tuple[float, float]]:
-    """Custom's (assets, debts) on each history day, from the DB file (read-only), written again: each connected Plaid
-    account's latest real snapshot on or before the day, each manual account's latest balance row on or before it; none
-    left out, and no archived manual account (it never counts in Custom)."""
+def worth_points(db: Path, days: list[str], excluded: set[str], archived: bool = False) -> dict[str, tuple[float, float]]:
+    """Net worth's (assets, debts) on each history day without the accounts in `excluded`, from the DB file (read-only),
+    written again: each connected Plaid account's latest real snapshot on or before the day, each manual account's latest
+    balance row on or before it. `archived` (All): a manual account counts until the day it was archived; in Custom an
+    archived one never counts."""
     conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
     try:
         plaid = conn.execute("SELECT a.account_id, a.type FROM accounts a JOIN items i ON i.item_id = a.item_id WHERE "
                              "i.removed_at IS NULL AND a.type IN ('depository', 'investment', 'credit', 'loan')").fetchall()
-        mine = conn.execute("SELECT id, kind FROM manual_accounts WHERE archived_at IS NULL").fetchall()
+        mine = conn.execute("SELECT id, kind, date(archived_at, 'localtime') FROM manual_accounts" + ("" if archived else " WHERE archived_at IS NULL")).fetchall()
         out = {}
         for day in days:
             a = d = 0.0
@@ -2028,8 +2278,8 @@ def custom_points(db: Path, days: list[str], excluded: set[str]) -> dict[str, tu
                                  "NULL ORDER BY date DESC LIMIT 1", (aid, day)).fetchone()
                 if v:
                     a, d = (a + v[0], d) if typ in ("depository", "investment") else (a, d + v[0])
-            for mid, kind in mine:
-                if f"manual:{mid}" in excluded:
+            for mid, kind, until in mine:
+                if f"manual:{mid}" in excluded or until and day >= until:
                     continue
                 v = conn.execute("SELECT balance FROM manual_balance_history WHERE manual_account_id = ? AND date <= ? "
                                  "ORDER BY date DESC LIMIT 1", (mid, day)).fetchone()
@@ -2049,7 +2299,7 @@ def custom_note(n: int) -> str:
     return f"Custom · {n} account{'' if n == 1 else 's'} not counted" if n else "Custom · every account counted"
 
 
-def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli: dict, settings: dict,
+def check_worth_modes(A: Audit, ov: dict, acc: dict, owed: float, dom: dict, cli: dict, settings: dict,
                       settings_after: dict, db: Path | None = None) -> None:
     """TASK-14 / TASK-15: the net worth switch, All · Custom. Custom = every account except the saved selection (GET
     /api/settings networth_excluded), recomputed from the accounts: its assets / debts / net are the counted accounts'
@@ -2064,8 +2314,11 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
     nw = acc["net_worth"]
     c = nw.get("custom") or {}
     sel = set(settings.get("networth_excluded") or [])
-    live = [m for m in acc["manual"] if not m["archived_at"]]
+    gone = left_out(db)   # hidden everywhere: in neither view (#47)
+    live = [m for m in acc["manual"] if not m["archived_at"] and f"manual:{m['id']}" not in gone]
     held = on_card_ids(acc)
+    # the owner's own lists keep a hidden manual account, marked as not counted
+    listed = [f"manual:{m['id']}" for m in acc["manual"] if not m["archived_at"] and f"manual:{m['id']}" in gone]
     # (id, group, balance counted, asset?, name, shown in the sidebar without "show all", its own balance): a loan held on
     # a credit card counts 0 (its money is in the card's balance), its own balance stays what it is
     accts = [(a["account_id"], TYPE_GROUP[a["type"]], a["current"] or 0, a["type"] in ("depository", "investment"), a["name"],
@@ -2074,6 +2327,11 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
                m["balance"]) for m in live]
     counted = [x for x in accts if x[0] not in sel]
     left = [x for x in accts if x[0] in sel]
+    if db:
+        now = {k: g for k, g in current_accounts(db).items() if k not in gone}
+        A.eq("net worth counts every current account that isn't hidden (from the file)", sorted(x[0] for x in accts), sorted(now))
+        A.eq("each group's count = its accounts that aren't hidden (from the file)", [(g["key"], g["count"]) for g in nw["breakdown"]],
+             [(g["key"], sum(v == g["key"] for v in now.values())) for g in nw["breakdown"]])
     c_assets = sum(x[2] for x in counted if x[3])
     c_debts = sum(x[2] for x in counted if not x[3])
     # TASK-22: payments in transit to a card Custom counts are counted as paid
@@ -2097,7 +2355,10 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
     brief = lambda b: b and [b.get("assets"), b.get("debts"), b.get("net"), [x["id"] for x in b.get("excluded", [])]]  # noqa: E731
     A.ok("Overview API custom = Accounts API custom (the whole block)", ov["net_worth"].get("custom") == c,
          got=brief(ov["net_worth"].get("custom")), want=brief(c))
-    want_points = custom_points(db, [p["date"] for p in nw["history"]], sel | {f"manual:{i}" for i in held}) if db else {}
+    days = [p["date"] for p in nw["history"]]
+    want_points = worth_points(db, days, sel | gone | {f"manual:{i}" for i in held}) if db else {}
+    all_points = worth_points(db, days, gone, archived=True) if db else {}
+    all_transit = r2(sum(e["amount"] for e in in_transit))
     for p in nw["history"]:
         A.eq(f"history {p['date']}: custom_net = custom_assets - custom_debts", p.get("custom_net"),
              (p.get("custom_assets") or 0) - (p.get("custom_debts") or 0))
@@ -2107,11 +2368,15 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
                 want = (want[0], want[1] - c_transit)
             A.eq(f"history {p['date']}: custom_assets / custom_debts = the counted accounts' balances that day (from the DB)",
                  [p.get("custom_assets"), p.get("custom_debts")], [r2(x) for x in want])
+            a, d = all_points[p["date"]]
+            d -= all_transit if p["date"] == acc.get("today") else 0
+            A.eq(f"history {p['date']}: assets / debts / net = every account's balances that day but the hidden ones' (from the DB)",
+                 [p["assets"], p["debts"], p["net"]], [r2(a), r2(d), r2(a - d)])
     # the hidden --cash-only (TASK-14's flag, one more release): the Cash & debts preset, whatever is saved
     out = cli.get("networth_cash")
     if out is not None:
         cash = sum(x[2] for x in accts if x[1] == "cash")
-        owe = debt["total"] - r2(sum(e["amount"] for e in nw.get("in_transit") or []))   # (every card counts in the preset)
+        owe = owed - r2(sum(e["amount"] for e in nw.get("in_transit") or []))   # (every card counts in the preset)
         A.eq("finance networth --cash-only --json: cash_only = cash - every debt (the preset, not the saved selection)",
              out.get("cash_only"), {"assets": r2(cash), "debts": r2(owe), "net": r2(cash - owe)})
         A.eq("finance networth --cash-only --json: top net / mode", [out.get("net"), out.get("mode")], [r2(cash - owe), "cash_only"])
@@ -2151,7 +2416,7 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
                 A.eq(f"{tag} finance networth --json lists every group", [g["key"] for g in groups_out], [g["key"] for g in nw["breakdown"]])
                 A.eq(f"{tag} finance networth --json: each account's nw_id / counted = the saved selection",
                      sorted((a["nw_id"], a["counted"]) for g in groups_out for a in g["accounts"]),
-                     sorted((x[0], x[0] not in sel) for x in accts))
+                     sorted([(x[0], x[0] not in sel) for x in accts] + [(x, False) for x in listed]))
             else:
                 want = [g["key"] for g in nw["breakdown"] if not (g["count"] and not g["custom"]["count"])]
                 A.eq(f"{tag} finance networth --custom --json lists the groups not left out entirely", [g["key"] for g in groups_out], want)
@@ -2187,7 +2452,7 @@ def check_worth_modes(A: Audit, ov: dict, acc: dict, debt: dict, dom: dict, cli:
         A.eq(f"{tag} 'Not counted' tags on the Accounts cards: exactly the accounts left out",
              sorted({name_key(t) for t in acc_d.get("tagged") or []}), [] if key == "all" else sorted({name_key(x[4]) for x in left}))
         A.eq(f"{tag} 'Not counted' tags in the sidebar (accounts under $1 wait behind 'show all')", acc_d.get("side_tagged"),
-             0 if key == "all" else sum(x[5] for x in left))
+             0 if key == "all" else sum(x[5] for x in left) + len(listed))
         line = [p["net" if key == "all" else "custom_net"] for p in history]
         A.eq(f"{tag} the net worth chart plots {'net' if key == 'all' else 'custom_net'}", acc_d.get("nwchart"),
              line if len(history) >= 2 else None)
@@ -2276,8 +2541,28 @@ def check_settings(A: Audit, S: Site, d: dict, db: Path | None) -> None:
         prefs_cli = run_cli(db, "settings")["valuations"]
         conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
         check_slots(A, used, conn)
-        rows = conn.execute("SELECT COUNT(*) FROM transactions WHERE removed = 0").fetchone()[0]
+        per = dict(conn.execute("SELECT account_id, COUNT(*) FROM transactions WHERE removed = 0 GROUP BY account_id"))
+        rows, on_list = (sum(n for k, n in per.items() if k not in left_out(db, s)) for s in (None, "transactions"))
         conn.close()
+    # #47: "Accounts in totals": every current account once, the ones left out exactly as saved, each heading's count right
+    seen = {g["state"]: g["ids"] for g in d["totals"]}
+    A.eq("Settings 'Accounts in totals': each heading's count = its rows", [g["says"] for g in d["totals"]], [len(g["ids"]) for g in d["totals"]])
+    if db:
+        conn = sqlite3.connect(f"file:{db.resolve()}?mode=ro", uri=True)
+        current = [r[0] for r in conn.execute("SELECT account_id FROM accounts UNION ALL SELECT 'manual:' || id FROM manual_accounts "
+                                              "WHERE archived_at IS NULL")]
+        last = conn.execute("SELECT status FROM alpaca_snapshots WHERE counted = 1 ORDER BY date DESC LIMIT 1").fetchone()
+        current += ["alpaca:live"] if last and last[0] == "ACTIVE" else []   # connected by API: in its own table
+        custom = conn.execute("SELECT value FROM settings WHERE key = 'networth_excluded'").fetchone()
+        conn.close()
+        gone = left_out(db)
+        some = (set(json.loads(custom[0])) if custom else set()).union(
+            *(left_out(db, s) for s in ("spending", "budgets", "bills", "goals", "investments", "transactions"))) - gone
+        A.eq("Settings 'Accounts in totals': every current account once", sorted(x for ids in seen.values() for x in ids), sorted(current))
+        A.eq("Settings 'Accounts in totals': Counted everywhere = the accounts no section leaves out", sorted(seen.get("counted", [])),
+             sorted(x for x in current if x not in gone | some))
+        A.eq("Settings 'Accounts in totals': Left out of some sections = the ones on a section's list", sorted(seen.get("some", [])),
+             sorted(x for x in current if x in some))
     page = S.get("/api/settings/page")
     sources = d["sources"] or []
     A.eq("Settings shows every value source", [x["name"] for x in sources], list(SOURCE_PROVIDER))
@@ -2308,13 +2593,16 @@ def check_settings(A: Audit, S: Site, d: dict, db: Path | None) -> None:
          want="every transaction (N)")
     if m:
         n = int(m.group(1).replace(",", ""))
-        A.eq("export count = Transactions page 'All' count", n, S.get("/api/transactions", kind="all", limit=1)["total"], tol=0)
-        if rows is not None:
-            A.eq("export count = every transaction not removed (the file)", n, rows, tol=0)
+        listed = S.get("/api/transactions", kind="all", limit=1)["total"]
+        if rows is None:
+            A.eq("export count = Transactions page 'All' count", n, listed, tol=0)
+        else:
+            A.eq("export count = every transaction not removed or hidden (the file)", n, rows, tol=0)
+            A.eq("Transactions page 'All' count = the same, less the accounts left out of the list", listed, on_list, tol=0)
 
 
 def check_percentages(A: Audit, dom: dict, ov: dict, bp: dict, debt: dict, inv: dict, acc: dict,
-                      goals: dict | None = None) -> None:
+                      goals: dict | None = None, gone: Iterable[str] = (), net: float | None = None) -> None:
     """Each percentage the pages show, recomputed from the API numbers it's made of (the ones shown next to it are
     checked above), within 0.5 point (0.05 for one shown with a decimal). One the audit can't place is a FAIL, so
     none goes unchecked."""
@@ -2332,7 +2620,7 @@ def check_percentages(A: Audit, dom: dict, ov: dict, bp: dict, debt: dict, inv: 
             if p["kind"] == "where":
                 A.ok(f"{where} (checked above, over the included total)", True, got=shown, want="row check")
                 continue
-            want, how = pct_want(p, ov, bp, debt, inv, acc, goals)
+            want, how = pct_want(p, ov, bp, debt, inv, acc, goals, gone, net)
             if p["kind"] == "change" and want is not None:   # "-$335.00 (33.5%) past month": the amount beside the %
                 ch = (inv.get("changes") or {}).get(p.get("range") or "1m") or {}
                 A.eq(f"{where} amount = the range's change", money(p["node"]), ch.get("amount"), tol=TOL)

@@ -11,11 +11,11 @@ import logging
 import math
 import sqlite3
 from datetime import date, timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import urlsplit
 
-from . import (alpaca, bills, caticons, catops, classify, config, goals, groupbudget, insights, logos, manual, mcp_state,
-               portfolio, prefs, report, reports, simplefin_sync, txmeta, valuation)
+from . import (alpaca, bills, caticons, catops, classify, config, enablebanking, goals, groupbudget, insights, logos,
+               manual, mcp_state, portfolio, prefs, report, reports, simplefin_sync, txmeta, valuation, visibility)
 from .db import account_policy_sql, now
 
 # Only these image hosts are ever handed to the browser (they're also the CSP img-src).
@@ -256,6 +256,25 @@ def _account_sql(accounts: list[str]) -> tuple[str, list[Any]] | None:
 
 
 def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date | None = None) -> dict[str, Any]:
+    """_transactions, with ?account= (an account id, may repeat; visibility.filter_accounts). A hidden account's
+    transactions are here only when it is one of them, and `hidden_accounts` then names it: they're in no total. The same
+    goes for an account left out of the Transactions list, in `left_out_accounts`: its payments still count elsewhere."""
+    ids = list_param(params.get("account"), "account")
+    if not ids:
+        return _transactions(conn, params, today)
+    known = {a["id"]: a for a in visibility.filter_accounts(conn)}
+    unknown = next((x for x in ids if x not in known), None)
+    if unknown is not None:
+        raise ApiError("that account isn't connected any more, or has no transactions", field="account")
+    with visibility.picked(conn, ids):
+        page = _transactions(conn, params, today, ids)
+    page["hidden_accounts"] = [known[x] for x in ids if known[x]["state"] == "hidden"]
+    page["left_out_accounts"] = [known[x] for x in ids if known[x]["state"] == "counted" and "transactions" in known[x]["left_out"]]
+    return page
+
+
+def _transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date | None = None,
+                  accounts: Sequence[str] = ()) -> dict[str, Any]:
     """The Transactions page: ?month, q, bank, kind, ?source= (one Cash flow income source), and (polish P1) any of the
     picked categories (?category=, may repeat), groups (?group=) or ?uncategorized=1, any of the picked tags (?tag=),
     any of the picked accounts (?account=, may repeat), and ?sort= (SORTS). Every filter narrows; the counts, the
@@ -296,12 +315,17 @@ def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date |
             raise ApiError(str(e)) from None
         where.append(f"{sql} AND {insights.currency_is_sql(insights._display(conn), 'v.iso_currency')}")   # the report reads the display currency only
         args += sargs
-    cats, groups, tags, accounts = (list_param(params.get(k), k) for k in LIST_PARAMS)
+    cats, groups, tags = (list_param(params.get(k), k) for k in ("category", "group", "tag"))
     picked = category_filter(cats, groups, params.get("uncategorized") in ("1", "true"))
     tagged = (txmeta.any_tag_sql(len(tags)), tags) if tags else None   # TASK-19: one tag; P1: any of several
-    acct = _account_sql(accounts)
-    full_where = where + [p[0] for p in (picked, tagged, acct) if p]
-    full_args = args + [a for p in (picked, tagged, acct) if p for a in p[1]]
+    others = where + [p[0] for p in (picked, tagged) if p], args + [a for p in (picked, tagged) if p for a in p[1]]
+    if accounts:
+        where = where + [f"v.account_id IN ({', '.join('?' * len(accounts))})"]
+        args = [*args, *accounts]
+    else:   # the account filter is the one place that lists a left-out account's transactions
+        where = [*where, insights.counts_sql(conn, "transactions")]
+    full_where = where + [p[0] for p in (picked, tagged) if p]
+    full_args = args + [a for p in (picked, tagged) if p for a in p[1]]
     page = transaction_page(conn, full_where, full_args, kind, limit, offset, sort)
     bills.decorate(conn, page["rows"])  # TASK-21: "higher / lower than usual" on a tracked bill's charge (the page only)
     amount = _amount_sql(cats, groups)
@@ -310,13 +334,20 @@ def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date |
     page.update(sort=sort, **_totals(conn, full_where, full_args, kind, amount, sorted({r["date"] for r in page["rows"]})))
     page.update(period=period.json(), coverage_month=transaction_coverage(conn))
     if params.get("facets") in ("1", "true"):
-        page["facets"] = facets(conn, kind, (where + ([tagged[0]] if tagged else []) + ([acct[0]] if acct else []),
-                                             args + (tagged[1] if tagged else []) + (acct[1] if acct else [])),
-                                (where + ([picked[0]] if picked else []) + ([acct[0]] if acct else []),
-                                 args + (picked[1] if picked else []) + (acct[1] if acct else [])),
-                                (where + ([picked[0]] if picked else []) + ([tagged[0]] if tagged else []),
-                                 args + (picked[1] if picked else []) + (tagged[1] if tagged else [])))
+        page["facets"] = facets(conn, kind, (where + ([tagged[0]] if tagged else []), args + (tagged[1] if tagged else [])),
+                                (where + ([picked[0]] if picked else []), args + (picked[1] if picked else [])), accounts)
+        page["facets"]["accounts"] = account_facet(conn, kind, *others)
     return page
+
+
+def account_facet(conn: sqlite3.Connection, kind: str, where: list[str], args: list[Any]) -> list[dict[str, Any]]:
+    """The filter drawer's Account list: each account with how many transactions it has for every other filter. A hidden
+    account's own count is only ever on its own row."""
+    accounts = visibility.filter_accounts(conn)
+    with visibility.picked(conn, [a["id"] for a in accounts if a["state"] == "hidden"]):
+        counts = dict(conn.execute(f"SELECT v.account_id, COUNT(*) FROM v_transactions v WHERE {' AND '.join(where) or '1 = 1'} "
+                                   f"AND {KINDS[kind]} GROUP BY v.account_id", args).fetchall())
+    return [{**a, "count": counts.get(a["id"], 0)} for a in accounts]
 
 
 def transaction_coverage(conn: sqlite3.Connection) -> str | None:
@@ -327,7 +358,7 @@ def transaction_coverage(conn: sqlite3.Connection) -> str | None:
     """
     return conn.execute(f"SELECT MAX(first_month) FROM (SELECT MIN(substr(t.date, 1, 7)) AS first_month "
                         f"FROM items i JOIN transactions t ON t.item_id = i.item_id AND t.removed = 0 "
-                        f"WHERE i.removed_at IS NULL AND {account_policy_sql('t')} GROUP BY i.item_id)").fetchone()[0]
+                        f"WHERE i.removed_at IS NULL AND {account_policy_sql('t', section='transactions')} GROUP BY i.item_id)").fetchone()[0]
 
 
 def _totals(conn: sqlite3.Connection, where: list[str], args: list[Any], kind: str, amount: tuple[str, list[Any]],
@@ -378,13 +409,12 @@ def _totals(conn: sqlite3.Connection, where: list[str], args: list[Any], kind: s
 
 
 def facets(conn: sqlite3.Connection, kind: str, for_categories: tuple[list[str], list[Any]],
-           for_tags: tuple[list[str], list[Any]], for_accounts: tuple[list[str], list[Any]] | None = None) -> dict[str, Any]:
+           for_tags: tuple[list[str], list[Any]], accounts: Sequence[str] = ()) -> dict[str, Any]:
     """polish P1: the filter drawer's counts, each for the kind shown and every other filter (`for_categories`: all but
     the category picks; `for_tags`: all but the tag picks). categories {name: n} and groups {name: n}: the transactions
     each would match (a split one counts once in each category its lines are in, and once in a group), so with no other
     filter a spending category's count is Where it went's; uncategorized: n; tags [{name, count}]: every tag in use,
-    most used first; accounts [{account_id, name, mask, institution, count}]: every account with rows, its count
-    ignoring the account picks (`for_accounts`, defaulting to `for_categories` for older callers)."""
+    most used first, the picked `accounts`' own included when one of them is hidden."""
     def base(w: list[str]) -> str:
         return f"{' AND '.join(w) or '1 = 1'} AND {KINDS[kind]}"
     lines = ("FROM v_transactions v LEFT JOIN transaction_splits s ON s.transaction_id = v.transaction_id "
@@ -397,28 +427,14 @@ def facets(conn: sqlite3.Connection, kind: str, for_categories: tuple[list[str],
     w, a = for_tags
     tagged = dict(conn.execute(f"SELECT tt.tag_id, COUNT(DISTINCT v.transaction_id) FROM v_transactions v JOIN transaction_tags tt "
                                f"ON tt.transaction_id = v.transaction_id WHERE {base(w)} GROUP BY tt.tag_id", a).fetchall())
+    policy = account_policy_sql("t", section="transactions")
+    if accounts:
+        policy = f"({policy} OR t.account_id IN ({', '.join('?' * len(accounts))}))"
     tags = [{"name": r["name"], "count": tagged.get(r["id"], 0)} for r in conn.execute(
         f"SELECT tg.id, tg.name, COUNT(t.transaction_id) AS n FROM tags tg JOIN transaction_tags tt ON tt.tag_id = tg.id "
-        f"JOIN transactions t ON t.transaction_id = tt.transaction_id AND t.removed = 0 AND {account_policy_sql('t')} "
-        f"GROUP BY tg.id ORDER BY n DESC, tg.name COLLATE NOCASE")]
-    if for_accounts is None:   # older callers (tests): counts follow for_categories
-        for_accounts = for_categories
-    aw, aa = for_accounts
-    counted = {r["account_id"]: r["n"] for r in conn.execute(
-        f"SELECT v.account_id, COUNT(*) AS n FROM v_transactions v WHERE {base(aw)} GROUP BY v.account_id", aa)}
-    accounts_out = []
-    for aid, aname, amask, ainst in conn.execute(
-            "SELECT v.account_id, v.account_name, v.account_mask, v.institution_name FROM v_transactions v "
-            "WHERE v.account_id IS NOT NULL GROUP BY v.account_id ORDER BY v.account_name COLLATE NOCASE, v.account_id"):
-        if aname is None and str(aid).startswith("manual:"):   # the view names a manual account only for import rows
-            row = conn.execute("SELECT name, institution FROM manual_accounts WHERE id = ?",
-                               (str(aid)[7:],)).fetchone()
-            if row:
-                aname, ainst = row
-        accounts_out.append({"account_id": aid, "name": aname, "mask": amask, "institution": ainst,
-                             "count": counted.get(aid, 0)})
-    return {"categories": cats, "groups": groups, "uncategorized": uncategorized, "tags": tags,
-            "accounts": accounts_out}
+        f"JOIN transactions t ON t.transaction_id = tt.transaction_id AND t.removed = 0 AND {policy} "
+        f"GROUP BY tg.id ORDER BY n DESC, tg.name COLLATE NOCASE", list(accounts))]
+    return {"categories": cats, "groups": groups, "uncategorized": uncategorized, "tags": tags}
 
 
 def transaction_page(conn: sqlite3.Connection, where: list[str], args: list[Any], kind: str = "all",
@@ -438,7 +454,8 @@ def transaction_page(conn: sqlite3.Connection, where: list[str], args: list[Any]
 
 def recent(conn: sqlite3.Connection, month: str, n: int = 10) -> list[dict[str, Any]]:
     rows = conn.execute(
-        f"{TXN_SELECT} WHERE v.month = ? AND v.is_transfer = 0 ORDER BY {SORTS[DEFAULT_SORT]} LIMIT ?", (month, n)).fetchall()
+        f"{TXN_SELECT} WHERE v.month = ? AND v.is_transfer = 0 AND {insights.counts_sql(conn, 'transactions')} "
+        f"ORDER BY {SORTS[DEFAULT_SORT]} LIMIT ?", (month, n)).fetchall()
     return [_txn(r) for r in rows]
 
 
@@ -446,10 +463,12 @@ def recent(conn: sqlite3.Connection, month: str, n: int = 10) -> list[dict[str, 
 
 def overview(conn: sqlite3.Connection, params: dict[str, str], today: date) -> dict[str, Any]:
     month = month_param(params.get("month"), today)
-    rec = insights.recurring(conn, today)
-    items = [_clean_images(r) for r in rec["items"]]
-    cats = insights.category_spend(conn, month, today, rec)
-    alerts = insights.alerts(conn, month, today, cats)
+    rec = insights.per_section(conn, lambda s: insights.recurring(conn, today, section=s))
+    spent = insights.per_section(conn, lambda s: insights.category_spend(conn, month, today, rec(s), s))
+    bill_rec = rec("bills")
+    items = [_clean_images(r) for r in bill_rec["items"]]
+    cats, budget_cats = spent("spending"), spent("budgets")
+    alerts = insights.alerts(conn, month, today, budget_cats)
     nw = insights.net_worth(conn, history=False, today=today)
     banks = conn.execute("SELECT COUNT(*) FROM items WHERE removed_at IS NULL AND provider IN ('plaid','enablebanking')").fetchone()[0]
     api_items = alpaca.items_payload(conn)
@@ -457,13 +476,14 @@ def overview(conn: sqlite3.Connection, params: dict[str, str], today: date) -> d
     sf_connected = 1 if sf["connected"] else 0
     sf_broken = 1 if sf["state"] in ("needs_login", "subscription", "quota", "disconnected") else 0
     horizon = (today + timedelta(days=30)).isoformat()
-    flow = insights.cashflow(conn, 6, today, end=month)
+    flows = insights.per_section(conn, lambda s: insights.cashflow(conn, 6, today, end=month, section=s))
+    flow = flows("spending")
     return {
         "month": month,
         "today": today.isoformat(),
         "summary": insights.month_summary(conn, month, today),
-        "pace": insights.pace_projection(conn, month, today, rec),
-        "budgets": insights.budgets(conn, month, today, cats),
+        "pace": insights.pace_projection(conn, month, today, rec("spending")),
+        "budgets": insights.budgets(conn, month, today, budget_cats),
         "categories": cats,
         "spend_groups": insights.group_spend(conn, month, cats),
         "alerts": alerts,
@@ -475,18 +495,21 @@ def overview(conn: sqlite3.Connection, params: dict[str, str], today: date) -> d
                       + sum(it["status"] != "active" or bool(it["error_code"]) for it in api_items) + sf_broken},
         "bills": [r for r in items if r["kind"] == "bill"],
         "upcoming": [r for r in items if today.isoformat() <= r["next_expected"] <= horizon],
-        "recurring_totals": rec["monthly_totals"],
+        "recurring_totals": bill_rec["monthly_totals"],
         "cashflow": flow,
         "net_worth": {k: nw[k] for k in ("assets", "debts", "net", "custom")}
                      | ({"in_transit": nw["in_transit"]} if nw["in_transit"] else {}),   # TASK-22: counted in the net
         "investments": investments_tile(conn, today),
-        "debt": debt_tile(conn, today, nw["in_transit"]),
+        "debt": debt_tile(conn, today, insights.transit_entries(
+            conn, today, {*insights.excluded_accounts(conn, "investments"), *(a["id"] for a in nw["foreign"])},
+            insights.networth_excluded(conn))),
         "cards_due": cards_due(conn, today),
         "category_history": insights.category_history(conn, [m["month"] for m in flow["months"]]),
         "recent": recent(conn, month),
         "last_sync": last_sync(conn),
         "chart": {"excluded": chart_excluded(conn), "fixed_categories": list(insights.FIXED_CATEGORIES)},
-        "goals": goals.tile(conn, today),  # TASK-19: the Overview's Goals tile
+        # TASK-19: the Overview's Goals tile; `net` = the month's income - spending on the accounts Goals counts (#47)
+        "goals": {**goals.tile(conn, today), "net": flows("goals")["months"][-1]["net"]},
     }
 
 
@@ -524,7 +547,7 @@ def cards_due(conn: sqlite3.Connection, today: date, days: int = insights.DUE_SO
                    FROM liabilities l JOIN accounts a ON a.account_id = l.account_id
                    JOIN items i ON i.item_id = a.item_id
                    WHERE i.removed_at IS NULL AND l.kind = 'credit' AND l.minimum_payment_amount > 0
-                     AND l.next_payment_due_date BETWEEN ? AND ? AND {account_policy_sql("a")}
+                     AND l.next_payment_due_date BETWEEN ? AND ? AND {account_policy_sql("a", section="investments")}
                    ORDER BY l.next_payment_due_date""",
                 (today.isoformat(), end))]
 
@@ -534,7 +557,7 @@ def counts(conn: sqlite3.Connection, params: dict[str, str], today: date) -> dic
     month = month_param(params.get("month"), today)
     total, review = conn.execute(
         f"SELECT COUNT(*), COALESCE(SUM(CASE WHEN {REVIEW_SQL} THEN 1 ELSE 0 END), 0) "
-        "FROM v_transactions v WHERE v.month = ?", (month,)).fetchone()
+        f"FROM v_transactions v WHERE v.month = ? AND {insights.counts_sql(conn, 'transactions')}", (month,)).fetchone()
     b = insights.budgets(conn, month, today)
     return {"month": month, "transactions": total, "review": review, "over": b["over"], "warn": b["warn"],
             "recurring": insights.recurring(conn, today)["count"]}
@@ -622,14 +645,15 @@ def budget_groups(conn: sqlite3.Connection, cats: list[dict[str, Any]]) -> list[
 
 def budgets_page(conn: sqlite3.Connection, params: dict[str, str], today: date) -> dict[str, Any]:
     month = month_param(params.get("month"), today)
-    flow = insights.cashflow(conn, 6, today, end=month)
+    flow = insights.cashflow(conn, 6, today, end=month, section="budgets")
     months = [m["month"] for m in flow["months"]]
     raw = insights.suggest_caps(conn, 3, today)
     suggestions = quiet_suggestions(raw)
     # Every category's suggestion (capped or not; null when there's no usable one) for the budget editor's
     # "Suggested $X · Use". Only the editor shows it: capped rows stay quiet.
     editor = {c["category"]: c["suggested"] for c in raw["categories"]}
-    cats = [{**c, "suggested": editor.get(c["category"])} for c in insights.category_spend(conn, month, today)]
+    cats = [{**c, "suggested": editor.get(c["category"])}
+            for c in insights.category_spend(conn, month, today, section="budgets")]
     for c in cats:
         # polish P2A: a category with no budget that carries spending now but has no history to suggest from (the finer
         # Plaid mapping filed it there only lately) gets `starter`: what it has taken so far, rounded up like the rest.
@@ -657,7 +681,7 @@ def budgets_page(conn: sqlite3.Connection, params: dict[str, str], today: date) 
             "months": months,
             "coverage": [{"month": m["month"], "coverage": m["coverage"], "missing": m["missing"],
                           "is_current": m["is_current"]} for m in flow["months"]],
-            "series": insights.category_history(conn, months),
+            "series": insights.category_history(conn, months, "budgets"),
         },
     }
 
@@ -673,7 +697,7 @@ def sparks(conn: sqlite3.Connection, today: date, days: int = 60) -> dict[str, l
     out: dict[str, list[float]] = {}
     for r in conn.execute(
             f"""SELECT s.account_id, s.current FROM balance_snapshots s JOIN accounts a ON a.account_id = s.account_id
-                WHERE s.date >= ? AND s.current IS NOT NULL AND {account_policy_sql("a")}
+                WHERE s.date >= ? AND s.current IS NOT NULL AND {account_policy_sql("a", section="networth")}
                 ORDER BY s.date""", (since,)):
         out.setdefault(r["account_id"], []).append(r["current"])
     return out
@@ -688,6 +712,9 @@ def accounts(conn: sqlite3.Connection, params: dict[str, str] | None = None,
         log.info("vendor logo trigger failed: %s", e)
     s = report.status(conn)  # built on v_items: never includes access tokens
     connected = sorted({it["institution_id"] for it in s["items"] if not it["removed_at"] and it["institution_id"]})
+    for it in s["items"]:
+        if it["provider"] == "enablebanking" and not it["removed_at"]:
+            it.update(enablebanking.consent(conn, it["item_id"]))
     liab = {r["account_id"]: {"apr": r["interest_rate"], "min_payment": r["minimum_payment_amount"],
                               "due_date": r["next_payment_due_date"]}
             for r in conn.execute("SELECT account_id, interest_rate, minimum_payment_amount, next_payment_due_date "
@@ -698,6 +725,7 @@ def accounts(conn: sqlite3.Connection, params: dict[str, str] | None = None,
             # lists `finance networth-custom --reset` / `--preset cash-and-debts` save, so the two cannot drift.
             "networth_presets": {"everything": [], "cash_and_debts": insights.cash_preset(conn)},
             "manual": manual.summary(conn, today)["accounts"], "sparks": sparks(conn, today),
+            "loan_options": manual.loan_options(conn),   # the car / home form's loan picker: manual and synced
             "liabilities": liab, "institutions": logos.institutions_payload(conn),
             "valuation": valuation.providers(conn, today),
             "api_items": alpaca.items_payload(conn),  # TASK-19: Alpaca (read-only API; no Plaid slot)
@@ -812,7 +840,11 @@ def category_groups(conn: sqlite3.Connection, params: dict[str, str] | None = No
 # (TASK-15) is the Custom net worth's selection, the accounts it leaves out (insights.networth_excluded).
 # excluded_accounts is the separate account policy: the accounts left out of every read (db.account_policy_sql).
 SETTING_KEYS = ("chart_excluded_categories", "networth_excluded", "excluded_accounts",
-                "reports_paychecks", "reports_forecast_accounts")   # 0.5 B2: the Reports pages' two answers
+                "reports_paychecks", "reports_forecast_accounts", reports.PAYCHECK_OVERRIDES_SETTING,
+                reports.PLANNED_INFLOWS_SETTING)
+_FORECAST_SETTING_READERS = {reports.PAYCHECK_SETTING: reports.paycheck_answers,
+                             reports.PAYCHECK_OVERRIDES_SETTING: reports.paycheck_overrides,
+                             reports.PLANNED_INFLOWS_SETTING: reports.planned_inflows}
 MAX_EXCLUDED = 50
 
 
@@ -826,11 +858,14 @@ def chart_excluded(conn: sqlite3.Connection) -> list[str]:
 
 
 def settings(conn: sqlite3.Connection, params: dict[str, str] | None = None, today: date | None = None) -> dict[str, Any]:
-    return {"chart_excluded_categories": chart_excluded(conn), "fixed_categories": list(insights.FIXED_CATEGORIES),
+    return {reports.PAYCHECK_VERSIONS_SETTING: reports.paycheck_versions(conn),
+            "chart_excluded_categories": chart_excluded(conn), "fixed_categories": list(insights.FIXED_CATEGORIES),
             "networth_excluded": insights.networth_excluded(conn),
             "excluded_accounts": insights.excluded_accounts(conn),
             "reports_paychecks": reports.paycheck_answers(conn),          # 0.5 B2: one answer per paycheck source
             "reports_forecast_accounts": reports.forecast_account_choice(conn),   # None: the checking defaults
+            reports.PAYCHECK_OVERRIDES_SETTING: reports.paycheck_overrides(conn),
+            reports.PLANNED_INFLOWS_SETTING: reports.planned_inflows(conn),
             "mcp": mcp_settings(conn),
             "prefs": prefs.public(conn)}   # TASK-18: the Settings page's values (sync & alerts, region, ...)
 
@@ -869,10 +904,85 @@ def _chart_setting(conn: sqlite3.Connection, value: Any) -> list[str]:
     return out
 
 
-def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, Any]:
+def _save_forecast_settings(conn: sqlite3.Connection, writes: dict[str, Any], snapshot: dict[str, Any],
+                            today: date) -> None:
+    answers_key, overrides_key, plans_key = (
+        reports.PAYCHECK_SETTING, reports.PAYCHECK_OVERRIDES_SETTING, reports.PLANNED_INFLOWS_SETTING)
+    versions_key = reports.PAYCHECK_VERSIONS_SETTING
+    cleaners = {answers_key: reports.clean_paycheck_answers, overrides_key: reports.clean_paycheck_overrides,
+                plans_key: lambda value: reports.clean_planned_inflows(conn, value, today)}
+    # HTTP callers lock before reading; in-process callers can already have a transaction.
+    outer = conn.in_transaction
+    conn.execute("SAVEPOINT forecast_settings" if outer else "BEGIN IMMEDIATE")
+    try:
+        readers = _FORECAST_SETTING_READERS | {versions_key: reports.paycheck_versions}
+        for key, expected in snapshot.items():
+            if readers[key](conn) != expected:
+                raise ApiError("Forecast settings changed elsewhere. Try again.", 409, field=key)
+        clean = {}
+        for key, value in writes.items():
+            try:
+                clean[key] = cleaners[key](value)
+            except reports.ReportError as e:
+                raise ApiError(str(e), field=key) from None
+        previous: dict[str, dict[str, Any]] = {}
+        if answers_key in clean:
+            previous[answers_key] = reports.paycheck_answers(conn)
+        if overrides_key in clean:
+            previous[overrides_key] = reports.paycheck_overrides(conn)
+        revoked = {}
+        if overrides_key in clean:
+            removed = previous[overrides_key].keys() - clean[overrides_key].keys()
+            if removed:
+                # An override supersedes an old answer. Removing it must not re-enable a prior Add.
+                answers = clean.get(answers_key)
+                if answers is None:
+                    answers = reports.paycheck_answers(conn)
+                revoked = {key: "omit" for key in removed if answers.get(key) == "add"}
+                if revoked:
+                    previous.setdefault(answers_key, answers)
+                    clean[answers_key] = {**answers, **revoked}
+        # The report settings helpers commit independently; use one upsert here to keep removal and revocation atomic.
+        stamp = now()
+        rows = {key: json.dumps(value, sort_keys=key == answers_key) for key, value in clean.items()}
+        if revoked:
+            # 'omit' is one byte longer than 'add'. Compact the map so removing a source at the cap is still safe.
+            rows[answers_key] = json.dumps(clean[answers_key], sort_keys=True, separators=(",", ":"))
+            if len(rows[answers_key]) > reports.PAYCHECK_SETTING_MAX_BYTES:
+                raise ApiError("The saved paycheck answers are too large to update", field=answers_key)
+        changed = {source for key, before in previous.items() for source in before.keys() | clean[key].keys()
+                   if before.get(source) != clean[key].get(source)}
+        if changed:
+            versions = reports.paycheck_versions(conn)
+            sources, floor = versions["sources"], versions["floor"]
+            version = max(sources.values(), default=floor) + 1
+            sources.update(dict.fromkeys(changed, version))
+            # Bound old source versions; evicted entries advance the default rather than making old forms valid again.
+            oldest = sorted(sources, key=sources.__getitem__)[:-reports.PAYCHECK_SETTING_MAX_ENTRIES]
+            for source in oldest:
+                floor = sources.pop(source)
+            rows[versions_key] = json.dumps({"floor": floor, "sources": sources})
+        conn.executemany("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                         [(key, value, stamp) for key, value in rows.items()])
+        if outer:
+            conn.execute("RELEASE forecast_settings")
+        else:
+            conn.commit()
+    except BaseException:
+        if not outer:
+            conn.rollback()
+        elif conn.in_transaction:
+            conn.execute("ROLLBACK TO forecast_settings")
+            conn.execute("RELEASE forecast_settings")
+        raise
+
+
+def save_settings(conn: sqlite3.Connection, data: dict[str, Any], *, today: date | None = None) -> dict[str, Any]:
     """{"chart_excluded_categories": [category, ...], "networth_excluded": [account id, ...],
     "excluded_accounts": [account id, ...], "reports_paychecks": {source key: "add" | "omit"},
-    "reports_forecast_accounts": [account id, ...]}, any one or more.
+    "reports_forecast_accounts": [account id, ...], "reports_paycheck_overrides": {source key: bool},
+    "reports_planned_inflows": [{id?, label, date, amount, account_id, matched_transaction_id?}, ...]}, any one or more.
     networth_excluded: the accounts the Custom net worth leaves out, as `finance networth --json` shows their ids (a
     Plaid account_id, or "manual:<id>"). An id that isn't a current account (unknown, archived, a removed bank's) is
     dropped, and the answer says so in `note` (with `dropped`); the rest is saved.
@@ -880,14 +990,27 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
     current account is kept, and the answer reports the ones that resolve to no account in `unresolved`.
     reports_paychecks / reports_forecast_accounts (0.5 B2): the Reports pages' answers. A paycheck answer is keyed by
     the source key `reports.detected_paychecks` returns (account | currency | label), never a bare label; the account
-    list keeps only eligible cash accounts. Both come back in the Settings payload."""
+    list keeps only eligible cash accounts. Both come back in the Settings payload.
+    Read-modify-write clients send settings_snapshot with the prior value of each answer, override or plan collection
+    being written (from GET /api/settings), plus any collections it depends on and the read-only paycheck versions
+    when applicable. A stale snapshot
+    rejects the write with 409. Omit it for a full replacement."""
+    snapshot_present = "settings_snapshot" in data
+    snapshot = data.get("settings_snapshot", {})
+    data = {key: value for key, value in data.items() if key != "settings_snapshot"}
     unknown = sorted(set(data) - set(SETTING_KEYS))
     if unknown:
         raise ApiError(f"unknown setting {unknown[0]!r}")
-    if not any(k in data for k in SETTING_KEYS):
-        raise ApiError("a setting is required: chart_excluded_categories (a list of category names), "
-                       "networth_excluded, excluded_accounts, reports_paychecks or reports_forecast_accounts",
-                       field="chart_excluded_categories")
+    if not data:
+        raise ApiError("a setting is required: " + ", ".join(SETTING_KEYS), field="chart_excluded_categories")
+    forecast_writes = {key: data[key] for key in _FORECAST_SETTING_READERS if key in data}
+    snapshot_keys = _FORECAST_SETTING_READERS.keys() | {reports.PAYCHECK_VERSIONS_SETTING}
+    if snapshot_present and (not isinstance(snapshot, dict) or not forecast_writes
+                             or not forecast_writes.keys() <= snapshot.keys() <= snapshot_keys
+                             or any(not isinstance(value, list if key == reports.PLANNED_INFLOWS_SETTING else dict)
+                                    for key, value in snapshot.items())):
+        raise ApiError("settings_snapshot must contain prior Forecast values, including each collection being saved",
+                       field="settings_snapshot")
     chart = _chart_setting(conn, data["chart_excluded_categories"]) if "chart_excluded_categories" in data else None
     ids = data.get("networth_excluded")
     if "networth_excluded" in data:
@@ -903,12 +1026,6 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
         if len(policy_ids) > insights.MAX_EXCLUDED_ACCOUNTS:
             raise ApiError(f"excluded_accounts takes at most {insights.MAX_EXCLUDED_ACCOUNTS} ids",
                            field="excluded_accounts")
-    answers = data.get("reports_paychecks")
-    if "reports_paychecks" in data:
-        try:
-            reports.clean_paycheck_answers(answers)       # validated here; written below, like the rest
-        except reports.ReportError as e:
-            raise ApiError(str(e), field="reports_paychecks") from None
     account_ids = data.get("reports_forecast_accounts")
     if "reports_forecast_accounts" in data:
         if not isinstance(account_ids, list) or not all(isinstance(x, str) for x in account_ids):
@@ -917,6 +1034,8 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
         if len(account_ids) > reports.MAX_FORECAST_ACCOUNTS:
             raise ApiError(f"reports_forecast_accounts takes at most {reports.MAX_FORECAST_ACCOUNTS} ids",
                            field="reports_forecast_accounts")
+    if forecast_writes:
+        _save_forecast_settings(conn, forecast_writes, snapshot, today or date.today())
     if chart is not None:  # everything is validated by now: all are saved, or (a 400 above) none
         with conn:
             conn.execute("INSERT INTO settings (key, value, updated_at) VALUES ('chart_excluded_categories', ?, ?) "
@@ -925,11 +1044,6 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
     dropped = insights.save_networth_excluded(conn, ids)[1] if ids is not None else []
     if policy_ids is not None:
         insights.save_excluded_accounts(conn, policy_ids)
-    if "reports_paychecks" in data:
-        try:
-            reports.save_paycheck_answers(conn, answers)
-        except reports.ReportError as e:   # unreachable: validated above
-            raise ApiError(str(e), field="reports_paychecks") from None
     account_dropped: list[str] = []
     if "reports_forecast_accounts" in data:
         account_dropped = reports.save_forecast_accounts(conn, account_ids)["dropped"]
@@ -946,9 +1060,9 @@ def save_settings(conn: sqlite3.Connection, data: dict[str, Any]) -> dict[str, A
     return out
 
 
-def save_settings_for_owner(conn: sqlite3.Connection, data: dict[str, Any], owner: str | None) -> dict[str, Any]:
+def save_settings_for_owner(conn: sqlite3.Connection, data: dict[str, Any], owner: str | None, today: date) -> dict[str, Any]:
     """Save legacy browser Settings, then scope its pending summary to the admitted request owner."""
-    out = save_settings(conn, data)
+    out = save_settings(conn, data, today=today)
     out["mcp"] = mcp_state.summary_for_owner(conn, owner)
     return out
 
@@ -984,16 +1098,16 @@ def set_transaction_category(conn: sqlite3.Connection, data: dict[str, Any]) -> 
     if not isinstance(make_rule, bool):
         raise ApiError("make_rule must be true or false")
     try:
+        txmeta._transaction(conn, tid)   # one the dashboard can show, a hidden account's included: checked before saving
         classify.set_category(conn, tid, category.strip(), source="user")
         changed, rule_id = 1, None
         if make_rule:
             saved = classify.rule_from_transaction(conn, tid, category.strip(), "user")
             rule_id = saved.id
             changed += saved.refiled + classify.apply(conn)["rule"]
-    except classify.ClassifyError as e:
+        row = txmeta._transaction(conn, tid)
+    except (classify.ClassifyError, txmeta.TxMetaError) as e:
         raise ApiError(str(e), 404 if str(e).startswith("unknown transaction") else 400) from None
-    row = conn.execute("SELECT category, category_source FROM v_transactions WHERE transaction_id = ?",
-                       (tid,)).fetchone()
     rule = conn.execute("SELECT match_field, pattern FROM rules WHERE id = ?", (rule_id,)).fetchone() if rule_id else None
     return {"transaction_id": tid, "category": row["category"], "category_source": row["category_source"],
             "changed": changed, "rule_id": rule_id,
@@ -1080,12 +1194,13 @@ def _manual_call(fn, *args):
 
 
 def manual_create(conn: sqlite3.Connection, data: dict[str, Any], today: date) -> dict[str, Any]:
-    """A vehicle / property also gets its VIN decoded and its first estimate here (valuation.create)."""
-    return _manual_call(valuation.create, conn, data, today)
+    """A vehicle / property also gets its VIN decoded and its first estimate here (valuation.create). A loan picked in the
+    form moves here from the car / home it was linked to (issue #67)."""
+    return _manual_call(valuation.create, conn, data, today, True)
 
 
 def manual_edit(conn: sqlite3.Connection, account_id: int, data: dict[str, Any], today: date) -> dict[str, Any]:
-    return _manual_call(valuation.edit, conn, account_id, data, today)
+    return _manual_call(valuation.edit, conn, account_id, data, today, True)
 
 
 def manual_refresh(conn: sqlite3.Connection, account_id: int, today: date) -> dict[str, Any]:

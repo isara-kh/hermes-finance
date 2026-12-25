@@ -2,7 +2,7 @@
  * funnel, with how many are picked) opens a drawer on the right, or a sheet from the bottom under 600px. In it:
  * Category (Uncategorized first, then each group with its categories: a group's box picks the whole group, a row's
  * count is how many payments it has in the month shown, typing filters), Tags (a multi-select: any of them matches),
- * Bank, and under 1024px Sort (the table's headers aren't shown there). The picks are a draft until "Show N payments";
+ * Bank, Account (the hidden ones last, #47: their payments show only when one is picked here), and under 1024px Sort (the table's headers aren't shown there). The picks are a draft until "Show N payments";
  * every count follows the draft and the rest of the page's filters (search, kind). What's picked shows as chips under
  * the bar, each one clears itself, with how many match and their total, and "Clear all". */
 (window.HF_EXT = window.HF_EXT || []).push((X) => {
@@ -20,17 +20,10 @@
     if (!GROUPS) GROUPS = api('/api/category-groups').catch((e) => { GROUPS = null; throw e; });
     return GROUPS;
   };
-  const picks = (f) => f.category.length + f.group.length + (f.uncategorized ? 1 : 0) + f.tag.length + (f.bank ? 1 : 0)
-    + f.account.length + (f.source ? 1 : 0);
+  const picks = (f) => f.category.length + f.group.length + (f.uncategorized ? 1 : 0) + f.tag.length + (f.bank ? 1 : 0) + f.account.length
+    + (f.source ? 1 : 0);
   // The income sources Cash flow counts (reports.INCOME_LABELS): a row opens Transactions on one of them (?source=)
   const SOURCES = {paychecks: 'Paychecks', interest_tax_refunds: 'Interest and tax refunds', other: 'Other income'};
-  // A picked account's label: from the last facets answer, else the page's account list, else the id itself.
-  const acctNameOf = (id, facets) => {
-    const f = (facets && facets.accounts || []).find((a) => a.account_id === id)
-      || (TX.el.accts || []).find((a) => a.account_id === id);
-    if (!f) return id;
-    return `${f.name || 'Account'}${f.mask ? ` \u2022\u2022${f.mask}` : ''}`;
-  };
   const groupOf = (data, name) => (data ? data.groups.find((g) => g.categories.some((c) => c.name === name)) : null);
 
   // ---- the bar: the Filters button; under it, the chips of what's picked ----------------------------------------------
@@ -53,6 +46,7 @@
   function chipLabel(data, kind, name) {
     if (kind === 'group') return [h('b', {}, name), ' · all'];
     if (kind === 'tag') return `#${name}`;
+    if (kind === 'account') return [h('span', {class: 'tfgp'}, 'Account'), name];
     if (kind === 'category') {
       return catLabel(name);
     }
@@ -76,10 +70,11 @@
       return;
     }
     const data = f.category.length ? await loadGroups().catch(() => null) : null;
+    if (f.account.some((id) => !X.accountTotals.find(id))) await X.accountTotals.load().catch(() => null);   // their names
     if (TX.filters !== f) return;
     // the chip clicked goes away with what it cleared: focus moves to the Filters button
     const then = (clear) => () => { clear(); if (btnCount.parentElement) btnCount.parentElement.focus(); };
-    const chip = (kind, name, clear) => h('button', {class: 'tfchip', type: 'button', 'aria-label': `Remove ${kind === 'tag' ? 'tag ' : ''}${name}`,
+    const chip = (kind, name, clear) => h('button', {class: 'tfchip', type: 'button', 'aria-label': `Remove ${['tag', 'account'].includes(kind) ? `${kind} ` : ''}${name}`,
       onclick: then(clear)}, chipLabel(data, kind, name), icon('x'));
     const drop = (k, name) => () => updateTx({[k]: f[k].filter((x) => x !== name)});
     fill(row,
@@ -88,7 +83,7 @@
       f.category.map((c) => chip('category', c, drop('category', c))),
       f.tag.map((t) => chip('tag', t, drop('tag', t))),
       f.bank ? chip('bank', f.bank, () => updateTx({bank: ''})) : null,
-      f.account.map((a) => chip('account', acctNameOf(a), drop('account', a))),
+      f.account.map((id) => chip('account', X.accountTotals.name(id), drop('account', id))),
       f.source ? chip('source', SOURCES[f.source] || f.source, () => updateTx({source: ''})) : null,
       sorted ? h('button', {class: 'tfchip tfsortc', type: 'button', 'aria-label': `Sorted by ${SORT_NAMES[f.sort]}: back to newest first`,
         onclick: then(() => updateTx({sort: 'date_desc'}))}, icon('sort'), SORT_NAMES[f.sort], icon('x')) : null,
@@ -137,6 +132,7 @@
     const expanded = new Set(data.groups.filter((g) => D.group.has(g.name) || g.categories.some((c) => D.category.has(c.name)))
       .map((g) => g.name));
     let tagsOpen = D.tag.size > 0;
+    let acctsOpen = D.account.size > 0;
 
     const sub = h('p', {class: 'tfsub', id: `${id}-sub`});
     const showBtn = h('button', {class: 'btn w', type: 'button', onclick: apply});
@@ -146,7 +142,8 @@
     const tree = h('div', {class: 'tftree', role: 'group', 'aria-label': 'Categories'});
     const tagBox = h('div', {class: 'tftags'});
     const bankBox = h('div', {class: 'tfpills', role: 'group', 'aria-label': 'Bank'});
-    const acctBox = h('div', {class: 'tfaccts'});
+    const acctCount = h('span', {class: 'tfsel'});
+    const acctBox = h('div', {class: 'tftags'});
     const sortSel = h('select', {class: 'tfsort', 'aria-label': 'Sort by'},
       Object.entries(SORT_NAMES).map(([k, label]) => h('option', {value: k, selected: k === D.sort}, label)));
     sortSel.addEventListener('change', () => { D.sort = sortSel.value; });
@@ -251,14 +248,51 @@
 
     function drawBanks() {
       const pill = (value, label) => h('button', {class: 'tfpill', type: 'button', 'aria-pressed': String(D.bank === value),
-        onclick: () => { D.bank = value; changed(); }}, label);
+        onclick: () => {
+          D.bank = value;
+          for (const id of [...D.account]) if (value && (accountOf(id) || {}).institution !== value) D.account.delete(id);   // another bank's
+          changed();
+        }}, label);
       fill(bankBox, pill('', 'All banks'), TX.el.banks.map((b) => pill(b, b)));
+    }
+
+    // The accounts, a picked bank's only, by bank and name; the hidden ones last under their own heading. A hidden account's
+    // payments are in no other list: not under All banks, nor under its own bank.
+    // a picked account the facets and the visibility list don't name (a manual account with no payments left) falls back to the page's account list
+    const accountOf = (id) => ((facets && facets.accounts) || []).find((a) => a.id === id) || X.accountTotals.find(id)
+      || (TX.el.accts || []).find((a) => a.account_id === id);
+    const acctText = (a) => `${a.name}${a.mask ? ` ••${a.mask}` : ''}`;
+    function drawAccounts() {
+      const names = [...D.account].map((id) => (accountOf(id) || {name: 'an account'}).name);
+      acctCount.textContent = names.length ? `${names.length} selected` : '';
+      const head = h('button', {class: 'tfdd', type: 'button', 'aria-expanded': String(acctsOpen), 'aria-controls': `${id}-al`,
+        'aria-label': names.length ? `Account: ${names.join(', ')}` : 'Any account',
+        onclick: () => { acctsOpen = !acctsOpen; drawAccounts(); acctBox.querySelector('.tfdd').focus(); }},
+      icon('wallet'), h('span', {class: 'tft'}, names.length ? names.join(', ') : 'Any account'), icon('chevd'));
+      if (!acctsOpen) { fill(acctBox, head); return; }
+      const old = acctBox.querySelector('.tfaccts');
+      const top = old ? old.scrollTop : 0;
+      const shown = ((facets && facets.accounts) || []).filter((a) => !D.bank || a.institution === D.bank);
+      const row = (a) => h('label', {class: 'tfr', dataset: {account: a.id}}, box(D.account.has(a.id), false, (on) => {
+        if (on) D.account.add(a.id); else D.account.delete(a.id);
+        changed();
+      }, acctText(a)), X.accountTotals.logo(a), h('span', {class: 'tft', title: acctText(a)}, a.name, a.mask ? h('span', {class: 'dim'}, ` ••${a.mask}`) : null),
+      a.state === 'hidden' ? icon('eye-off') : null, n(a.count));
+      const hidden = shown.filter((a) => a.state === 'hidden');
+      const list = h('div', {class: 'tfaccts', id: `${id}-al`, role: 'group', 'aria-label': 'Accounts'},
+        shown.filter((a) => a.state !== 'hidden').map(row),
+        hidden.length ? [h('div', {class: 'tfh2'}, 'Hidden from your totals'), hidden.map(row)] : null,
+        facets && !shown.length ? h('p', {class: 'tfnone'}, 'No account with payments yet.') : null);
+      fill(acctBox, head, h('div', {class: 'tfddp'}, list,
+        hidden.length ? h('p', {class: 'tfnote'}, 'Hidden accounts show only when you pick them.') : null));
+      list.scrollTop = top;
     }
 
     function summary() {
       const on = [D.uncategorized ? 'Uncategorized' : null, ...[...D.group].map((g) => `${g} (all)`),
         ...[...D.category].map((c) => catLabel(c)),
-        ...[...D.tag].map((x) => `#${x}`), D.bank || null, ...[...D.account].map((a) => acctNameOf(a, facets))].filter(Boolean);
+        ...[...D.tag].map((x) => `#${x}`), D.bank || null,
+        ...[...D.account].map((x) => (accountOf(x) || {name: 'an account'}).name)].filter(Boolean);
       const k = D.category.size + D.group.size + (D.uncategorized ? 1 : 0);
       catCount.textContent = k ? `${k} selected` : '';
       sub.textContent = on.length ? `${on.length} active · ${on.join(', ')}` : 'Nothing picked: every payment shows';
@@ -286,21 +320,6 @@
       clearTimeout(timer);
       timer = setTimeout(refresh, 120);
     }
-    function drawAccounts() {
-      const all = facets ? facets.accounts : [];
-      const extra = [...D.account].filter((id) => !all.some((a) => a.account_id === id))
-        .map((id) => ({account_id: id, name: id, mask: null, institution: null, count: 0}));
-      const rows = [...extra, ...all].map((a) => h('label', {class: 'tfr'},
-        box(D.account.has(a.account_id), false, (on) => {
-          if (on) D.account.add(a.account_id); else D.account.delete(a.account_id);
-          changed();
-        }, acctNameOf(a.account_id, facets)),
-        h('span', {class: 'tft'}, acctNameOf(a.account_id, facets),
-          a.institution ? h('span', {class: 'tfsub2'}, ` · ${a.institution}`) : null),
-        n(a.count)));
-      fill(acctBox, rows.length ? rows : h('p', {class: 'tfnone'}, 'No accounts yet.'));
-    }
-
     function draw() {
       const focused = document.activeElement;
       const label = focused && focused.closest && focused.closest('.tfd') && focused.getAttribute('aria-label');
@@ -339,7 +358,7 @@
       sec('Category', catCount, h('div', {class: 'tfsearch'}, icon('search'), q), tree),
       sec('Tags', null, tagBox),
       sec('Bank', null, bankBox),
-      sec('Account', null, acctBox),
+      sec('Account', acctCount, acctBox),
       h('section', {class: 'tfs tfsorts'}, h('div', {class: 'tfsh'}, h('h3', {}, h('label', {for: `${id}-s`}, 'Sort'))),
         Object.assign(sortSel, {id: `${id}-s`}))),
     h('div', {class: 'tfft'}, h('button', {class: 'btn ghost', type: 'button', onclick: reset}, 'Reset'), showBtn));

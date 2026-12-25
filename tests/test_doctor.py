@@ -18,7 +18,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from hermes_finance import db, doctor  # noqa: E402
+from hermes_finance import chat, clibrain, db, doctor  # noqa: E402
+from test_insights import pacific  # noqa: E402,F401
 
 NAMES = [n for n, _ in doctor.INTEGRATIONS]
 SENTINELS = {
@@ -39,7 +40,7 @@ def base_env(tmp: Path) -> dict:
             "HERMES_ENV_FILE": str(tmp / "no-env-file"), "FINANCE_SECRETS_FILE": str(tmp / "no-secrets-file"),
             "HERMES_ALPACA_KEY_FILE": str(tmp / "no-alpaca-file"), "FINANCE_DATA_DIR": str(tmp / "data"),
             "HERMES_HOME": str(tmp / "no-hermes"),
-            "HERMES_SIMPLEFIN": "off"}   # HERMES_PLAID stays unset on purpose: see the guard test's ALLOWLIST
+            "HERMES_SIMPLEFIN": "off"}   # HERMES_PLAID and HERMES_ENABLEBANKING stay unset on purpose: see the guard test's ALLOWLIST
 
 
 def doctor_run(env: dict, *args: str) -> subprocess.CompletedProcess:
@@ -363,6 +364,15 @@ def test_json_shape_is_pinned(tmp_path):
         assert c["status"] in ("ok", "off", "missing", "error")
         assert c["optional"] == (c["name"] in doctor.OPTIONAL)
         assert c["detail"].isascii() and " -> " not in c["detail"]
+
+
+def test_the_cli_check_shows_its_local_day(conn, pacific, monkeypatch):  # noqa: F811
+    """9 PM on Nov 2 in California is already Nov 3 in UTC."""
+    monkeypatch.setattr(chat, "brain", lambda conn: {"mode": "cli", "cli": "claude"})
+    monkeypatch.setattr(clibrain, "executable", lambda *a: Path("/bin/true"))
+    monkeypatch.setattr(clibrain, "ready", lambda *a: (Path("/bin/true"), ""))
+    monkeypatch.setattr(clibrain, "check_state", lambda conn: {"claude": {"at": "2026-11-03T05:00:00Z"}})
+    assert doctor.ai(conn, {}).detail == f"via {clibrain.CLIS['claude']['name']} (checked 2026-11-02)"
 
 
 def test_bad_usage_exits_2(tmp_path):

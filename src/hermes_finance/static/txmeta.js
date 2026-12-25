@@ -72,8 +72,7 @@
 
   function describe(f) {
     const cats = [f.uncategorized ? 'Uncategorized' : null, ...many(f.group).map((g) => `${g} (all)`), ...many(f.category)].filter(Boolean);
-    return [f.q ? `"${f.q}"` : null, cats.join(' or '), f.bank, many(f.tag).length ? `tagged ${many(f.tag).join(' or ')}` : null,
-      many(f.account).length ? `account ${many(f.account).join(' or ')}` : null,
+    return [f.q ? `"${f.q}"` : null, cats.join(' or '), f.bank, many(f.account).map((id) => X.accountTotals.name(id)).join(' or '), many(f.tag).length ? `tagged ${many(f.tag).join(' or ')}` : null,
       f.source ? ({paychecks: 'Paychecks', interest_tax_refunds: 'Interest and tax refunds', other: 'Other income'}[f.source] || f.source)
         : f.kind ? {review: 'needs review', spend: 'spending', income: 'income', transfers: 'transfers'}[f.kind] : null].filter(Boolean).join(' · ');
   }
@@ -90,7 +89,7 @@
   function saveSheet(f) {
     const picked = [...many(f.group), ...many(f.category), f.uncategorized ? 'Uncategorized' : null].filter(Boolean);
     const name = h('input', {id: 'sf-name', maxlength: '60', 'aria-label': 'Name', placeholder: 'e.g. Amazon this year',
-      value: (f.q ? f.q : f.tag ? `Tagged: ${many(f.tag).join(', ')}` : picked.join(', ') || f.bank || '').slice(0, 60)});
+      value: (f.q ? f.q : f.tag ? `Tagged: ${many(f.tag).join(', ')}` : picked.join(', ') || f.bank || many(f.account).map((id) => X.accountTotals.name(id)).join(', ')).slice(0, 60)});
     const err = h('p', {class: 'ferr', role: 'alert'});
     const save = async () => {
       try {

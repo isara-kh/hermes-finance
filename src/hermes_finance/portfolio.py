@@ -65,12 +65,12 @@ def _investment_series(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
     holding snapshots per day) and one per manual investment account (its balance history). Accounts in the account
     policy contribute nothing."""
     out: dict[str, dict[str, Any]] = {}
-    policy = set(insights.excluded_accounts(conn))
+    policy = set(insights.excluded_accounts(conn, "investments"))
     display = insights._display(conn)
     for r in conn.execute(
             f"""SELECT s.account_id, s.date, SUM(COALESCE(s.value, 0)) FROM holding_snapshots s
                JOIN accounts a ON a.account_id = s.account_id JOIN items i ON i.item_id = a.item_id
-               WHERE i.removed_at IS NULL AND {account_policy_sql("a")}
+               WHERE i.removed_at IS NULL AND {account_policy_sql("a", section="investments")}
                  AND {insights.currency_is_sql(display, "a.iso_currency")}
                GROUP BY s.account_id, s.date"""):
         out.setdefault(f"plaid:{r[0]}", {"values": {}, "until": None})["values"][r[1]] = r[2]
@@ -140,20 +140,20 @@ RESIDUAL_MIN = 0.01 - 1e-9  # a balance/holdings gap under a cent isn't shown
 
 
 def investments(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
-    policy = set(insights.excluded_accounts(conn))
+    policy = set(insights.excluded_accounts(conn, "investments"))
     display = insights._display(conn)
     accts = conn.execute(
         f"""SELECT a.account_id, a.name, a.official_name, a.mask, a.subtype, a.current_balance, a.iso_currency,
                   a.updated_at, i.institution_name, i.institution_id, i.item_id, i.provider
            FROM accounts a JOIN items i ON i.item_id = a.item_id
-           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a")}
+           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a", section="investments")}
            ORDER BY i.created_at, a.name""").fetchall()
     accts += [a for a in alpaca.networth_rows(conn) if a["account_id"] not in policy]  # TASK-19: Alpaca, while ACTIVE
     holdings = conn.execute(
         f"""SELECT h.*, a.name AS account_name, a.mask, sl.ticker IS NOT NULL AS has_logo FROM holdings h
            JOIN accounts a ON a.account_id = h.account_id JOIN items i ON i.item_id = a.item_id
            LEFT JOIN security_logos sl ON sl.ticker = UPPER(h.ticker_symbol) AND sl.png IS NOT NULL
-           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a")}
+           WHERE i.removed_at IS NULL AND a.type = 'investment' AND {account_policy_sql("a", section="investments")}
              AND {insights.currency_is_sql(display, "a.iso_currency")}
            ORDER BY COALESCE(h.institution_value, 0) DESC, h.security_id""").fetchall()
     extra = [h for h in alpaca.holding_rows(conn) if h["account_id"] not in policy]  # its positions and cash
@@ -284,12 +284,13 @@ def _matched(conn: sqlite3.Connection, row: sqlite3.Row, limit: int = 24) -> lis
     return out[:limit]
 
 
-def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
-    """Loans & debt. A loan held on a credit card (oncard.py) is listed with its own balance, progress and payoff
-    (`on_card` names the card) but its balance is part of the card's: the card counts in full (its `instalments`: the
-    loans it holds), `total` and the loan group totals leave the loan out (`on_cards`: what they leave out)."""
+def debt(conn: sqlite3.Connection, today: date, section: str = "investments") -> dict[str, Any]:
+    """The Loans & debt page. `section`: whose accounts count (a goal's payoff asks for "goals"). A loan held on
+    a credit card (oncard.py) is listed with its own balance (`on_card` names the card) but its balance is part of
+    the card's: the card counts in full (its `instalments`), `total` and the loan group totals leave the loan out
+    (`on_cards`: what they leave out)."""
     observations = ais_balance_state(conn)
-    policy = set(insights.excluded_accounts(conn))
+    policy = set(insights.excluded_accounts(conn, section))
     links = oncard.status(conn, policy)
     display = insights._display(conn)
     liab = {(r["account_id"]): r for r in conn.execute(
@@ -298,7 +299,7 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
         f"""SELECT a.account_id, a.name, a.official_name, a.mask, a.type, a.subtype, a.current_balance, a.credit_limit,
                   a.iso_currency, a.updated_at, i.institution_name, i.institution_id
            FROM accounts a JOIN items i ON i.item_id = a.item_id
-           WHERE i.removed_at IS NULL AND a.type IN ('credit', 'loan') AND {account_policy_sql("a")}
+           WHERE i.removed_at IS NULL AND a.type IN ('credit', 'loan') AND {account_policy_sql("a", section=section)}
            ORDER BY i.created_at, a.name""").fetchall()
     cards, loans, others = [], [], []
     for a in plaid:
@@ -306,11 +307,12 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
         observation = observations.get(a["account_id"], {})
         bal = _r(a["current_balance"] or 0.0)
         currency = (a["iso_currency"] or "").strip().upper() or display
+        due = manual.read_date(l["next_payment_due_date"]) if l else None
         base = {"id": a["account_id"], "manual": False, "name": a["name"], "official_name": a["official_name"],
                 "institution": a["institution_name"], "institution_id": a["institution_id"], "mask": a["mask"],
                 "balance": bal, "currency": currency, "counted": currency == display,
                 "apr": l["interest_rate"] if l else None,
-                "due_date": l["next_payment_due_date"] if l else None, "updated_at": a["updated_at"]}
+                "due_date": due.isoformat() if due else None, "updated_at": a["updated_at"]}
         if a["type"] == "credit":
             lim = a["credit_limit"]
             cards.append({**base, "limit": lim, "util": _r(bal / lim * 100) if lim else None,
@@ -320,9 +322,7 @@ def debt(conn: sqlite3.Connection, today: date) -> dict[str, Any]:
             key = _loan_key(a["subtype"])
             loans.append({**base, "subtype": key, "type_label": LOAN_LABELS[key], "monthly_payment": monthly,
                           "original_amount": None, "paid_pct": None, "paid_off": round(bal * 100) <= 0,
-                          "payoff": manual.payoff(bal, base["apr"], monthly,
-                                                  date.fromisoformat(base["due_date"]) if base["due_date"]
-                                                  else manual.add_one_month(today)),
+                          "payoff": manual.payoff(bal, base["apr"], monthly, due or manual.add_one_month(today)),
                           "next_payment": base["due_date"], "last_payment": None, "payments": [], "history": [],
                           "match_pattern": None, "balance_as_of": observation.get("booked_as_of"),
                           "stale": observation.get("retained_booked", False)})

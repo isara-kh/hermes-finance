@@ -8,7 +8,7 @@ Every `finance` command, with its `--help` exactly as the code prints it. Run th
 | Command | What it does |
 |---|---|
 | [`serve`](#finance-serve) | local budgeting dashboard; connect / reconnect banks |
-| [`sync`](#finance-sync) | pull transactions, balances, liabilities, holdings (Plaid and SimpleFIN) |
+| [`sync`](#finance-sync) | pull transactions, balances, liabilities, holdings from every connected bank |
 | [`status`](#finance-status) | items, accounts, balances, errors, slots used |
 | [`enablebanking`](#finance-enablebanking) | European read-only bank connections |
 | [`simplefin`](#finance-simplefin) | SimpleFIN Bridge: connection status, or claim a setup token |
@@ -22,6 +22,7 @@ Every `finance` command, with its `--help` exactly as the code prints it. Run th
 | [`ai-apply`](#finance-ai-apply) | apply the AI's decisions for an ai-queue run (validated, atomic, once) |
 | [`manual`](#finance-manual) | accounts Plaid can't see: list / add / edit / archive |
 | [`networth-custom`](#finance-networth-custom) | list or change which accounts the Custom net worth counts |
+| [`accounts`](#finance-accounts) | which accounts count in totals; hide one everywhere, or leave it out of a section |
 | [`account-policy`](#finance-account-policy) | list or change the accounts left out of every read |
 | [`match-payments`](#finance-match-payments) | apply new bank payments to loans and credit cards by their match pattern (source auto; never a connected card's payment) |
 | [`loan-match`](#finance-loan-match) | alias of match-payments |
@@ -58,15 +59,16 @@ Every `finance` command, with its `--help` exactly as the code prints it. Run th
 
 ```text
 usage: finance [-h] [-v]
-               {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
+               {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,accounts,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
                ...
 
-Plaid -> local SQLite budgeting pipeline
+Your banks -> a local SQLite database -> budgets, bills, goals, net worth
 
 positional arguments:
-  {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
+  {serve,sync,status,enablebanking,simplefin,query,export,classify-apply,unclassified,set-category,add-rule,ai-queue,ai-apply,manual,networth-custom,accounts,account-policy,match-payments,loan-match,loan-apply,loan-unapply,revalue,photos,api-usage,refresh-institutions,refresh-logos,spend,budget-status,txns,networth,bills,loans,holdings,cashflow,reports-spending,reports-cashflow,reports-forecast,mcp,settings,access,goals,alpaca-sync,doctor,backup,restore,categories,rules}
     serve               local budgeting dashboard; connect / reconnect banks
-    sync                pull transactions, balances, liabilities, holdings (Plaid and SimpleFIN)
+    sync                pull transactions, balances, liabilities, holdings from every connected
+                        bank
     status              items, accounts, balances, errors, slots used
     enablebanking       European read-only bank connections
     simplefin           SimpleFIN Bridge: connection status, or claim a setup token
@@ -80,6 +82,8 @@ positional arguments:
     ai-apply            apply the AI's decisions for an ai-queue run (validated, atomic, once)
     manual              accounts Plaid can't see: list / add / edit / archive
     networth-custom     list or change which accounts the Custom net worth counts
+    accounts            which accounts count in totals; hide one everywhere, or leave it out of a
+                        section
     account-policy      list or change the accounts left out of every read
     match-payments      apply new bank payments to loans and credit cards by their match pattern
                         (source auto; never a connected card's payment)
@@ -378,7 +382,8 @@ usage: finance manual add [-h] --kind
                           [--vehicle-make VEHICLE_MAKE] [--vehicle-model VEHICLE_MODEL]
                           [--vehicle-year VEHICLE_YEAR] [--vin VIN] [--vehicle-trim VEHICLE_TRIM]
                           [--mileage MILEAGE] [--zip ZIP_CODE] [--condition VEHICLE_CONDITION]
-                          [--address ADDRESS] [--loan LINKED_LOAN_ID] [--as-of BALANCE_AS_OF]
+                          [--address ADDRESS] [--loan LINKED_LOAN_ID]
+                          [--synced-loan LINKED_ACCOUNT_ID] [--as-of BALANCE_AS_OF]
                           [--on-card CARD_ID] [--json]
 
 options:
@@ -422,6 +427,10 @@ options:
   --loan LINKED_LOAN_ID
                         vehicles / property: the id of the manual loan it's financed by (its
                         equity)
+  --synced-loan LINKED_ACCOUNT_ID
+                        vehicles / property: the account_id of the synced loan or mortgage it's
+                        financed by (its equity); takes the place of --loan, and the other way
+                        round
   --as-of BALANCE_AS_OF
                         YYYY-MM-DD the balance was true (default: today)
   --on-card CARD_ID     loans: the id of the manual credit card it's billed through, whose balance
@@ -440,7 +449,8 @@ usage: finance manual edit [-h] [--name NAME] [--institution INSTITUTION] [--sub
                            [--vehicle-make VEHICLE_MAKE] [--vehicle-model VEHICLE_MODEL]
                            [--vehicle-year VEHICLE_YEAR] [--vin VIN] [--vehicle-trim VEHICLE_TRIM]
                            [--mileage MILEAGE] [--zip ZIP_CODE] [--condition VEHICLE_CONDITION]
-                           [--address ADDRESS] [--loan LINKED_LOAN_ID] [--as-of BALANCE_AS_OF]
+                           [--address ADDRESS] [--loan LINKED_LOAN_ID]
+                           [--synced-loan LINKED_ACCOUNT_ID] [--as-of BALANCE_AS_OF]
                            [--on-card CARD_ID|none] [--clear FIELD] [--use-estimate] [--json]
                            id
 
@@ -487,6 +497,10 @@ options:
   --loan LINKED_LOAN_ID
                         vehicles / property: the id of the manual loan it's financed by (its
                         equity)
+  --synced-loan LINKED_ACCOUNT_ID
+                        vehicles / property: the account_id of the synced loan or mortgage it's
+                        financed by (its equity); takes the place of --loan, and the other way
+                        round
   --as-of BALANCE_AS_OF
                         YYYY-MM-DD the balance was true (default: today)
   --on-card CARD_ID|none
@@ -496,7 +510,7 @@ options:
   --clear FIELD         unset an optional field (repeatable): institution, subtype, credit_limit,
                         interest_rate, original_amount, monthly_payment, match_pattern,
                         vehicle_make, vehicle_model, vehicle_year, vin, vehicle_trim, mileage,
-                        zip_code, address, vehicle_condition, linked_loan_id
+                        zip_code, address, vehicle_condition, linked_loan_id, linked_account_id
   --use-estimate        vehicles / property: follow the estimate again instead of your value
   --json
 ```
@@ -554,6 +568,112 @@ JSON: {today, changed: true | false | null, excluded: [id], custom: {assets, deb
   --on-card): the card's id; its signed is 0, its balance being part of the card's (otherwise null).
 ```
 
+## `finance accounts` {#finance-accounts}
+
+```text
+usage: finance accounts [-h] [--json] COMMAND ...
+
+Which accounts count. A hidden account leaves every total, report and agent answer. An excluded
+one leaves only the sections you name. Both keep syncing and nothing is deleted. Without a
+command: the accounts that count, and how many don't.
+
+positional arguments:
+  COMMAND
+    visibility  every account: counted, left out of some sections, hidden everywhere, or a copy
+    hide        leave accounts out of every total, report and agent answer
+    unhide      count hidden accounts again
+    exclude     leave accounts out of chosen sections; they still count in the others
+    include     count accounts in a section again (every section without --in)
+
+options:
+  -h, --help    show this help message and exit
+  --json        print the JSON described below
+
+ACCOUNT is an account's last digits, its name, part of its name, or its id. The full net worth
+leaves out hidden accounts only; its Custom view also leaves out networth-custom.
+```
+
+### `finance accounts visibility` {#finance-accounts-visibility}
+
+```text
+usage: finance accounts visibility [-h] [--json]
+
+Every current account with its id, whether it counts, and the sections that leave it out (read-
+only).
+
+options:
+  -h, --help  show this help message and exit
+  --json      print JSON
+```
+
+### `finance accounts hide` {#finance-accounts-hide}
+
+```text
+usage: finance accounts hide [-h] [--json] ACCOUNT [ACCOUNT ...]
+
+Leave accounts out of every total, report and agent answer.
+
+positional arguments:
+  ACCOUNT     last digits, a name, part of one, or an id
+
+options:
+  -h, --help  show this help message and exit
+  --json      print the result as JSON
+```
+
+### `finance accounts unhide` {#finance-accounts-unhide}
+
+```text
+usage: finance accounts unhide [-h] [--json] ACCOUNT [ACCOUNT ...]
+
+Count hidden accounts again.
+
+positional arguments:
+  ACCOUNT     last digits, a name, part of one, or an id
+
+options:
+  -h, --help  show this help message and exit
+  --json      print the result as JSON
+```
+
+### `finance accounts exclude` {#finance-accounts-exclude}
+
+```text
+usage: finance accounts exclude [-h] --from SECTION [SECTION ...] [--json] ACCOUNT [ACCOUNT ...]
+
+Leave accounts out of chosen sections; they still count in the others. Reports and the forecast
+follow spending. networth-custom is the selection `finance networth-custom` changes.
+
+positional arguments:
+  ACCOUNT               last digits, a name, part of one, or an id
+
+options:
+  -h, --help            show this help message and exit
+  --from SECTION [SECTION ...]
+                        networth-custom, spending, budgets, bills, goals, investments,
+                        transactions
+  --json                print the result as JSON
+```
+
+### `finance accounts include` {#finance-accounts-include}
+
+```text
+usage: finance accounts include [-h] [--in SECTION [SECTION ...]] [--json] ACCOUNT [ACCOUNT ...]
+
+Count accounts in a section again (every section without --in). A hidden account stays hidden: use
+unhide.
+
+positional arguments:
+  ACCOUNT               last digits, a name, part of one, or an id
+
+options:
+  -h, --help            show this help message and exit
+  --in SECTION [SECTION ...]
+                        networth-custom, spending, budgets, bills, goals, investments,
+                        transactions
+  --json                print the result as JSON
+```
+
 ## `finance account-policy` {#finance-account-policy}
 
 ```text
@@ -574,32 +694,37 @@ options:
   --list                show the saved policy and whether each id resolves (the default)
   --json                print the saved ids, the unresolved ids and the count
 
+This is the list `finance accounts hide` changes. A SimpleFIN duplicate is listed too, but only your answer on the Accounts page can count it again.
 An id is a Plaid account_id, or manual:<id>. An id that is not a current account is kept (a bank can be temporarily removed) and reported as unresolved.
 ```
 
 ## `finance match-payments` {#finance-match-payments}
 
 ```text
-usage: finance match-payments [-h] [--dry-run] [--suggest] [--json]
+usage: finance match-payments [-h] [--dry-run] [--suggest] [--scheduled] [--json]
 
 options:
-  -h, --help  show this help message and exit
-  --dry-run   show what would be applied; write nothing
-  --suggest   list unpaired card-payment lines that mention a manual card without a pattern, with
-              the pattern to use (nothing is saved)
+  -h, --help   show this help message and exit
+  --dry-run    show what would be applied; write nothing
+  --suggest    list unpaired card-payment lines that mention a manual card without a pattern, with
+               the pattern to use (nothing is saved)
+  --scheduled  the daily job's run: its agent reads the output, so nothing about a hidden account
+               is printed
   --json
 ```
 
 ## `finance loan-match` {#finance-loan-match}
 
 ```text
-usage: finance loan-match [-h] [--dry-run] [--suggest] [--json]
+usage: finance loan-match [-h] [--dry-run] [--suggest] [--scheduled] [--json]
 
 options:
-  -h, --help  show this help message and exit
-  --dry-run   show what would be applied; write nothing
-  --suggest   list unpaired card-payment lines that mention a manual card without a pattern, with
-              the pattern to use (nothing is saved)
+  -h, --help   show this help message and exit
+  --dry-run    show what would be applied; write nothing
+  --suggest    list unpaired card-payment lines that mention a manual card without a pattern, with
+               the pattern to use (nothing is saved)
+  --scheduled  the daily job's run: its agent reads the output, so nothing about a hidden account
+               is printed
   --json
 ```
 
@@ -634,12 +759,14 @@ options:
 ## `finance revalue` {#finance-revalue}
 
 ```text
-usage: finance revalue [-h] [--account N] [--dry-run] [--json]
+usage: finance revalue [-h] [--account N] [--dry-run] [--scheduled] [--json]
 
 options:
   -h, --help   show this help message and exit
   --account N  this manual account now (at most once a day)
   --dry-run    show what would be looked up; call and count nothing
+  --scheduled  the daily job's run: its agent reads the output, so nothing about a hidden account
+               is printed
   --json
 ```
 
@@ -1112,22 +1239,28 @@ options:
 The Reports Forecast page's numbers: the next N days of available balance on the chosen cash accounts (checking
 first; savings only when ticked in), using the bank's available balance. Loans, cards and investments are out, and an
 account in another currency is its own line, never added. Bills expected in the window are events (a late bill is one
-charge today, then the cycles in the window); a detected paycheck (three or more deposits on a steady cadence) is only
-listed until the owner adds it (one answer per source, bound to its account and currency). Everyday spending is one
+charge today, then the cycles in the window); a detected paycheck (three or more deposits that fit one pay schedule) is only
+listed until the owner adds it or selects the merchant as a paycheck. One-off planned inflows count on their entered
+date. Forecast income is bound to its account and currency. Everyday spending is one
 daily rate from the last three complete months (fixed bills and recurring charges left out); the two named lines give
 its end balances.
 
 JSON: {today, horizon: {days, start, end}, currency, accounts: [...], opening: {balance, as_of, stale_days, stale,
        accounts: [...]}, everyday: {start, end, days, total, rate, lower, higher, coverage, history_from, excluded},
-       events: [{date, label, kind: bill|subscription|paycheck, amount, category, variable, source, confirmed, overdue}],
+       events: [{date, label, kind: bill|subscription|paycheck|planned_inflow, amount, category, variable, source, confirmed, overdue}],
        paychecks: {detected: [{key, key_label, label, amount, cadence, cadence_label, last_date, next_expected,
-                                anchor_day?, days_until, count, account_id, answer}], included: [...],
+                                anchor_day?, days_until, count, account_id, answer, payday_needs_review?,
+                                previous_amount?, other_next?, paydays?}], included: [...],
                    excluded_by_account: [{key, label, amount, cadence, cadence_label, last_date, account_id,
                                           account_name}], answers_dropped},
        expected: {in, out, net}, lines: {lower, expected, higher: {label, daily, points: [{date, balance}], end,
        lowest}}, available, available_date, lowest: {date, balance}, other_currencies: [{currency, available,
        accounts}], unavailable_accounts: [...], warnings: [...]}
   amounts are signed: money out negative, money in positive. The lines are scenario paths, not a confidence range.
+  payday_needs_review: a payday whose deposit may not have been the paycheck; it is not projected, so plan an inflow if the pay is still due.
+  previous_amount: the pay before the last change, for the first few checks after it.
+  other_next: the next payday on another schedule that fits about as well.
+  paydays: the paydays still to come, from next_expected on; missing when the usual gap between deposits sets the schedule.
   an Add answer on a source whose account is not in the line is listed in excluded_by_account and not drawn; answers past
   the 200-answer cap are counted, not read, in answers_dropped.
 ```
@@ -1151,7 +1284,7 @@ Serves the finance_* tools over the Model Context Protocol on stdin/stdout, for 
 (Claude Desktop, Cursor, Codex, ...). The same tools as the Hermes plugin and the same numbers as `finance <command>
 --json`: finance_spend, finance_budget_status, finance_transactions, finance_networth, finance_bills, finance_loans,
 finance_holdings, finance_cashflow, finance_reports_spending, finance_reports_cashflow, finance_reports_forecast,
-finance_status, finance_goals, finance_rules, finance_categories. Read-only (the
+finance_status, finance_goals, finance_rules, finance_categories, finance_account_visibility. Read-only (the
 database is opened read-only; never calls Plaid).
 `finance serve` also serves them over streamable HTTP at /mcp, behind its access gate.
 
@@ -1159,8 +1292,8 @@ finance_sync syncs the banks now (Plaid, one sync a minute per bank) and says wh
 first asks the banks for fresh data, only if Settings allows it, and on a paid Plaid plan as a pending action.
 
 The write tools (finance_set_category, finance_add_rule, finance_set_cap, finance_track_bill,
-finance_create_category, finance_update_category, finance_delete_category) are listed only after
-`finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
+finance_create_category, finance_update_category, finance_delete_category,
+finance_set_account_visibility) are listed only after `finance mcp allow-writes on`, and even then a call changes nothing: it is saved as a pending action for you to
 decide (Settings -> Connect other agents -> Approve / Decline). Needs the optional extra: uv sync --extra mcp
 ```
 
@@ -1342,10 +1475,12 @@ JSON: {today, month, goals: [{id, kind: save|payoff|monthly, name, target, targe
 ## `finance alpaca-sync` {#finance-alpaca-sync}
 
 ```text
-usage: finance alpaca-sync [-h] [--json]
+usage: finance alpaca-sync [-h] [--scheduled] [--json]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help   show this help message and exit
+  --scheduled  the daily job's run: its agent reads the output, so nothing about a hidden account
+               is printed
   --json
 ```
 

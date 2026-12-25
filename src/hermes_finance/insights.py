@@ -23,11 +23,11 @@ import sqlite3
 import statistics
 from collections import defaultdict
 from datetime import date, datetime, timedelta
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
-from . import alpaca, groupbudget, oncard, rollover
+from . import alpaca, groupbudget, oncard, rollover, visibility
 from .money import SYMBOLS, code as currency_code, money
-from .db import ais_balance_state, ACCOUNT_POLICY_KEY, account_policy_sql, account_policy_value, display_currency, now
+from .db import ais_balance_state, ACCOUNT_POLICY_KEY, POLICY_SECTIONS, account_policy_sql, account_policy_value, display_currency, now
 
 log = logging.getLogger(__name__)
 
@@ -190,33 +190,55 @@ def local_day(ts: str | None) -> str | None:
 
 # --- small shared queries --------------------------------------------------------------------------
 
+def counts_sql(conn: sqlite3.Connection, section: str, alias: str = "v") -> str:
+    """SQL for a reader of v_transactions or v_spend_lines: the row's account counts in `section`. Those views already
+    leave out what is hidden everywhere, so this adds the section's own list, and nothing at all when that is empty."""
+    own = [k for k in POLICY_SECTIONS[section] if k != ACCOUNT_POLICY_KEY]
+    saved = conn.execute(f"SELECT value FROM settings WHERE key IN ({', '.join('?' * len(own))})", own).fetchall()
+    return account_policy_sql(alias, section=section) if any(account_policy_value(r[0])[0] for r in saved) else "1 = 1"
+
+
+def per_section(conn: sqlite3.Connection, read: Callable[[str], Any]) -> Callable[[str], Any]:
+    """`read(section)`, worked out once for all the sections that leave out the same accounts: a page that shows more
+    than one section (the Overview) detects its bills once unless they differ."""
+    done: dict[frozenset[str], Any] = {}
+
+    def get(section: str) -> Any:
+        key = frozenset(excluded_accounts(conn, section))
+        if key not in done:
+            done[key] = read(section)
+        return done[key]
+    return get
+
+
 def spend_by(conn: sqlite3.Connection, where: str = "1 = 1", args: Sequence[Any] = (),
-             group: str | None = None) -> dict[Any, tuple[float, int]]:
+             group: str | None = None, section: str = "spending") -> dict[Any, tuple[float, int]]:
     """Spending (SPENDING rows of `v_spend_lines v`) matching `where` (SQL, parameterized by `args`) ->
     {group value: (spend, count)}, or {None: (spend, count)} without a `group` expression. The month and category
     totals, pending spend, cash flow and `finance spend` all sum with this. count is transactions (a split one is one
     in each of its categories, and one in a total)."""
     sql = (f"SELECT {group or 'NULL'}, COALESCE(SUM({LINE_CENTS}), 0), COUNT(DISTINCT v.transaction_id) FROM {LINES} v "
-           f"WHERE {SPENDING} AND {currency_sql(conn)} AND ({where})")
+           f"WHERE {SPENDING} AND {currency_sql(conn)} AND {counts_sql(conn, section)} AND ({where})")
     if group:
         sql += f" GROUP BY {group}"
     return {r[0]: (_r(r[1]), r[2]) for r in conn.execute(sql, args)}
 
 
-def _spend(conn: sqlite3.Connection, month: str) -> float:
-    return spend_by(conn, "v.month = ?", (month,))[None][0]
+def _spend(conn: sqlite3.Connection, month: str, section: str = "spending") -> float:
+    return spend_by(conn, "v.month = ?", (month,), section=section)[None][0]
 
 
-def _income(conn: sqlite3.Connection, month: str) -> float:
+def _income(conn: sqlite3.Connection, month: str, section: str = "spending") -> float:
     row = conn.execute(f"SELECT COALESCE(-SUM({LINE_CENTS}), 0) FROM {LINES} v WHERE v.month = ? AND v.is_income = 1 "
-                       f"AND {currency_sql(conn)}", (month,)).fetchone()
+                       f"AND {currency_sql(conn)} AND {counts_sql(conn, section)}", (month,)).fetchone()
     return _r(row[0])
 
 
 def _daily_spend(conn: sqlite3.Connection, month: str) -> dict[int, float]:
     rows = conn.execute(
         f"SELECT CAST(substr(v.date, 9, 2) AS INTEGER) AS day, SUM({LINE_CENTS}) FROM {LINES} v "
-        f"WHERE v.month = ? AND {SPENDING} AND {currency_sql(conn)} GROUP BY day", (month,))
+        f"WHERE v.month = ? AND {SPENDING} AND {currency_sql(conn)} AND {counts_sql(conn, 'spending')} "
+        f"GROUP BY day", (month,))
     return {r[0]: r[1] for r in rows}
 
 
@@ -231,18 +253,20 @@ def _cumulative(daily: dict[int, float], n: int) -> list[float]:
     return [_r(x) for x in out]
 
 
-def _category_month_spend(conn: sqlite3.Connection, month: str) -> dict[int, tuple[float, int]]:
-    return spend_by(conn, "v.month = ?", (month,), "v.category_id")
+def _category_month_spend(conn: sqlite3.Connection, month: str,
+                          section: str = "spending") -> dict[int, tuple[float, int]]:
+    return spend_by(conn, "v.month = ?", (month,), "v.category_id", section)
 
 
-def _foreign_month_spend(conn: sqlite3.Connection, month: str) -> dict[int, list[dict[str, Any]]]:
+def _foreign_month_spend(conn: sqlite3.Connection, month: str,
+                         section: str = "spending") -> dict[int, list[dict[str, Any]]]:
     """{category_id: [{currency, spend, count}]}: spending this month in a currency other than the display one. It is
     shown beside a category ("also EUR 23.80") but never added to a cap, a total or a projection."""
     code = _display(conn)
     rows = conn.execute(
         f"""SELECT v.category_id, UPPER(TRIM(v.iso_currency)) AS currency,
                    COALESCE(SUM(v.spend), 0) AS spend, COUNT(DISTINCT v.transaction_id) AS n
-            FROM {LINES} v WHERE v.month = ? AND {SPENDING}
+            FROM {LINES} v WHERE v.month = ? AND {SPENDING} AND {counts_sql(conn, section)}
               AND {currency_is_sql(code, "v.iso_currency", other=True)}
             GROUP BY v.category_id, currency ORDER BY currency""", (month,))
     out: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -316,10 +340,11 @@ def pace_projection(conn: sqlite3.Connection, month: str, today: date | None = N
     merchants (monthly, every 2 / 3 / 6 months, yearly). Bills still due = those recurring items expected from today to
     the end of this month that haven't been seen this month (current month only), at their amount (a bill whose amount
     changes: its estimate). An every-2-months bill is due only in the month it's expected.
+    `rec`: recurring() over the accounts Spending counts, like everything else here.
     """
     today = _today(today)
     s = month_summary(conn, month, today)
-    rec = rec if rec is not None else recurring(conn, today)
+    rec = rec if rec is not None else recurring(conn, today, section="spending")
     periodic = _periodic(rec)
     fixed = 0.0
     for _, spend in _fixed_rows(conn, month, _keys(periodic)):
@@ -354,17 +379,19 @@ def pace_projection(conn: sqlite3.Connection, month: str, today: date | None = N
 
 
 def category_pace(conn: sqlite3.Connection, month: str, today: date | None = None,
-                  rec: dict[str, Any] | None = None, cats: list[dict[str, Any]] | None = None) -> dict[str, float]:
+                  rec: dict[str, Any] | None = None, cats: list[dict[str, Any]] | None = None,
+                  section: str = "spending") -> dict[str, float]:
     """pace_projection() for each spending category on its own (same fixed spend, pace and bills-due rules):
-    category -> its spend + its discretionary spend at its daily pace for the days left + its bills still due."""
+    category -> its spend + its discretionary spend at its daily pace for the days left + its bills still due.
+    `section`: whose accounts count, here and in `rec` and `cats`."""
     today = _today(today)
-    rec = rec if rec is not None else recurring(conn, today)
-    cats = cats if cats is not None else category_spend(conn, month, today)
+    rec = rec if rec is not None else recurring(conn, today, section=section)
+    cats = cats if cats is not None else category_spend(conn, month, today, rec, section)
     periodic = _periodic(rec)
     fixed: dict[str, float] = defaultdict(float)
-    for category, spend in _fixed_rows(conn, month, _keys(periodic)):
+    for category, spend in _fixed_rows(conn, month, _keys(periodic), section):
         fixed[category] += spend
-    for o in _one_offs(conn, month, _keys(periodic)):
+    for o in _one_offs(conn, month, _keys(periodic), section):
         fixed[o["category"]] += o["amount"]
     due: dict[str, float] = defaultdict(float)
     for r in _bills_due(periodic, month, today):
@@ -387,30 +414,33 @@ def _keys(items: list[dict[str, Any]]) -> set[str]:
     return {k for r in items for k in r.get("keys", [r["key"]])}
 
 
-def _fixed_rows(conn: sqlite3.Connection, month: str, keys: set[str]) -> Iterator[tuple[str, float]]:
+def _fixed_rows(conn: sqlite3.Connection, month: str, keys: set[str],
+                section: str = "spending") -> Iterator[tuple[str, float]]:
     """(category, spend) of the month's fixed spending, which the pace doesn't extrapolate: the FIXED_CATEGORIES
     plus charges from the PERIODIC recurring merchants in `keys`."""
     for row in conn.execute(
             f"SELECT v.category, v.merchant_name, v.name, v.spend FROM {LINES} v "
-            f"WHERE v.month = ? AND {SPENDING} AND {currency_sql(conn)}", (month,)):
+            f"WHERE v.month = ? AND {SPENDING} AND {currency_sql(conn)} AND {counts_sql(conn, section)}", (month,)):
         if row["category"] in FIXED_CATEGORIES or merchant_key(row["merchant_name"], row["name"]) in keys:
             yield row["category"], row["spend"]
 
 
-def _one_offs(conn: sqlite3.Connection, month: str, periodic_keys: set[str]) -> list[dict[str, Any]]:
+def _one_offs(conn: sqlite3.Connection, month: str, periodic_keys: set[str],
+              section: str = "spending") -> list[dict[str, Any]]:
     """The month's one-time purchases, biggest first: spending lines of at least ONE_OFF_MIN, outside the fixed spend
     (_fixed_rows), from a merchant with fewer than ONE_OFF_REGULAR_CHARGES charges in the ONE_OFF_LOOKBACK_MONTHS
     before this month. The pace projection counts them once instead of stretching them over the days left."""
     start = add_months(month, -ONE_OFF_LOOKBACK_MONTHS)
+    counts = f"{currency_sql(conn)} AND {counts_sql(conn, section)}"
     seen: dict[str, int] = defaultdict(int)
     for row in conn.execute(
             f"SELECT v.merchant_name, v.name FROM {LINES} v WHERE v.month >= ? AND v.month < ? AND {SPENDING} "
-            f"AND v.spend > 0 AND {currency_sql(conn)}", (start, month)):
+            f"AND v.spend > 0 AND {counts}", (start, month)):
         seen[merchant_key(row["merchant_name"], row["name"])] += 1
     out = []
     for row in conn.execute(
             f"SELECT v.date, v.category, v.merchant_name, v.name, v.spend FROM {LINES} v "
-            f"WHERE v.month = ? AND {SPENDING} AND {currency_sql(conn)} AND v.spend >= ?", (month, ONE_OFF_MIN)):
+            f"WHERE v.month = ? AND {SPENDING} AND {counts} AND v.spend >= ?", (month, ONE_OFF_MIN)):
         key = merchant_key(row["merchant_name"], row["name"])
         if row["category"] in FIXED_CATEGORIES or key in periodic_keys or seen[key] >= ONE_OFF_REGULAR_CHARGES:
             continue
@@ -428,12 +458,13 @@ def _bills_due(periodic: list[dict[str, Any]], month: str, today: date) -> list[
 
 
 def bills_due_by_category(conn: sqlite3.Connection, month: str, today: date | None = None,
-                          rec: dict[str, Any] | None = None) -> dict[str, list[dict[str, Any]]]:
+                          rec: dict[str, Any] | None = None,
+                          section: str = "spending") -> dict[str, list[dict[str, Any]]]:
     """The month's recurring bills still due (the pace projection's bills_due), per category, soonest first."""
     today = _today(today)
     if month != month_of(today):
         return {}
-    rec = rec if rec is not None else recurring(conn, today)
+    rec = rec if rec is not None else recurring(conn, today, section=section)
     out: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in sorted(_bills_due(_periodic(rec), month, today), key=lambda r: (r["next_expected"], r["merchant"])):
         out[r["category"]].append({"merchant": r["merchant"], "amount": r["amount"],
@@ -445,17 +476,18 @@ def bills_due_by_category(conn: sqlite3.Connection, month: str, today: date | No
 # --- 3. category spend -----------------------------------------------------------------------------
 
 def category_spend(conn: sqlite3.Connection, month: str, today: date | None = None,
-                   rec: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                   rec: dict[str, Any] | None = None, section: str = "spending") -> list[dict[str, Any]]:
     """Every spending category: spend, count, last month, 3-month average, cap, pct of cap (spend / cap), its
     recurring bills still due this month (`due`, `bills_due`; current month only), left (cap - spend - due, negative
     when over; None without a cap) and status. The status comes from spend + due: a bill that will land this month
     counts before it posts. With rollover on for a category (TASK-19, rollover.py), `cap` is the effective cap (the cap
-    you set, `base_cap`, plus last month's unused part, `rollover`): pct, left and status use it."""
+    you set, `base_cap`, plus last month's unused part, `rollover`): pct, left and status use it.
+    `section`: "spending" or "budgets", whose accounts count here and in `rec`. The two can leave out different ones."""
     today = _today(today)
-    cur = _category_month_spend(conn, month)
-    prev = [_category_month_spend(conn, add_months(month, -i)) for i in (1, 2, 3)]
-    due_by = bills_due_by_category(conn, month, today, rec)
-    foreign = _foreign_month_spend(conn, month)
+    cur = _category_month_spend(conn, month, section)
+    prev = [_category_month_spend(conn, add_months(month, -i), section) for i in (1, 2, 3)]
+    due_by = bills_due_by_category(conn, month, today, rec, section)
+    foreign = _foreign_month_spend(conn, month, section)
     rolls = rollover.enabled(conn)
     out = []
     for c in _spending_categories(conn):
@@ -500,9 +532,9 @@ def group_spend(conn: sqlite3.Connection, month: str, cats: list[dict[str, Any]]
     return sorted(out, key=lambda g: -g["spend"])
 
 
-def category_history(conn: sqlite3.Connection, months: list[str]) -> dict[str, list[float]]:
+def category_history(conn: sqlite3.Connection, months: list[str], section: str = "spending") -> dict[str, list[float]]:
     """Spend per spending category for each of `months` (for the budget mini-charts)."""
-    per_month = [_category_month_spend(conn, m) for m in months]
+    per_month = [_category_month_spend(conn, m, section) for m in months]
     return {c["name"]: [pm.get(c["id"], (0.0, 0))[0] for pm in per_month] for c in _spending_categories(conn)}
 
 
@@ -528,7 +560,7 @@ def budgets(conn: sqlite3.Connection, month: str, today: date | None = None,
     bills_due. That rest is paid from its group's free cap room first (`under`), the remainder is `over_amount`, and a
     group the rest alone pushes over adds one to `over`. `count` / `under_count` / `warn` still count the caps."""
     today = _today(today)
-    cats = cats if cats is not None else category_spend(conn, month, today)
+    cats = cats if cats is not None else category_spend(conn, month, today, section="budgets")
     capped = sorted((c for c in cats if c["cap"] is not None),
                     key=lambda c: (-(c["pct"] if c["pct"] is not None else math.inf), c["category"]))
     units = groupbudget.units(conn, cats)
@@ -601,7 +633,7 @@ def suggest_caps(conn: sqlite3.Connection, months: int = 3, today: date | None =
     NO_SUGGEST categories (fixed bills, the needs-review bucket, rare fees) are left out."""
     today = _today(today)
     ms = [add_months(month_of(today), -i) for i in range(months, 0, -1)]  # oldest first
-    per_month = [_category_month_spend(conn, m) for m in ms]
+    per_month = [_category_month_spend(conn, m, "budgets") for m in ms]
     out = []
     for c in _spending_categories(conn):
         if c["name"] in NO_SUGGEST:
@@ -920,20 +952,40 @@ def usual_of(t: dict[str, Any]) -> dict[str, Any] | None:
     return {"low": t["usual_low"], "high": t["usual_high"], "source": "you"} if t.get("usual_low") else None
 
 
+def start_counts(conn: sqlite3.Connection, t: dict[str, Any], keys: Iterable[str], section: str = "everywhere") -> bool:
+    """Whether the charge a tracked bill started from is on an account `section` counts (#47). tracked_bills keeps that
+    charge's date and amount but not its account. A pending charge posts under a new id, so it is looked up by both. If
+    neither is there, it counts unless a left-out account has charges from the same merchant."""
+    out = excluded_accounts(conn, section)
+    if not out:
+        return True
+    for column in ("transaction_id", "pending_transaction_id"):
+        row = conn.execute(f"SELECT account_id FROM transactions WHERE {column} = ?", (t["anchor_transaction_id"],)).fetchone()
+        if row:
+            return row[0] not in out
+    return not any(merchant_key(r[0], r[1]) in keys for r in conn.execute(
+        "SELECT DISTINCT merchant_name, name FROM transactions WHERE account_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(out),)))
+
+
 def _tracked_item(conn: sqlite3.Connection, t: dict[str, Any], txns: list[Any], keys: list[str],
-                  today: date) -> dict[str, Any]:
+                  today: date, section: str = "bills") -> dict[str, Any] | None:
     """A bill tracked by hand: every charge from its merchant (any account) in its cadence's window, and the charge it
     started from. Next = the last charge + the median interval (when it fits the cadence) or the cadence's nominal days.
     Amount: the last charge; changing each time, the median of the last 3, or while there are fewer than 3 charges and
-    the owner typed what it usually is, the middle of that (a single charge is never the estimate then)."""
+    the owner typed what it usually is, the middle of that (a single charge is never the estimate then). None when
+    `section` leaves out every account it was paid from: the saved charge it started from doesn't count there either."""
     cadence = t["cadence"]
-    if not txns:  # nothing from it in the last 25 months: its anchor's row, if Plaid still has it
+    anchored = conn is None or start_counts(conn, t, keys, section)
+    if not txns and anchored:  # nothing from it in the last 25 months: its anchor's row, if Plaid still has it
         txns = [r for r in conn.execute(
             _REC_SELECT.format(where=f"v.transaction_id = ? AND {currency_sql(conn)}"), (t["anchor_transaction_id"],))]
     since = _shift_months(today, -LOOKBACK_MONTHS[cadence]).isoformat()
     per_day = dict((d.isoformat(), a) for d, a in _per_day(r for r in txns if r["date"] >= since))
-    if t["anchor_date"] not in per_day and (t["anchor_date"] >= since or not per_day):
+    if anchored and t["anchor_date"] not in per_day and (t["anchor_date"] >= since or not per_day):
         per_day[t["anchor_date"]] = t["anchor_amount"]  # the charge it starts from (older, or gone from Plaid)
+    if not per_day:
+        return None
     charges = [(date.fromisoformat(d), a) for d, a in sorted(per_day.items())]
     intervals = [(b[0] - a[0]).days for a, b in zip(charges, charges[1:])]
     lo, hi = CADENCE_RANGE[cadence]
@@ -970,7 +1022,7 @@ _REC_SELECT = """SELECT v.transaction_id, v.date, v.name, v.merchant_name, v.spe
 
 
 def recurring(conn: sqlite3.Connection, today: date | None = None,
-              tracked: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+              tracked: list[dict[str, Any]] | None = None, section: str = "bills") -> dict[str, Any]:
     """Detect recurring charges, and add the bills tracked by hand (TASK-21).
 
     Only core charges count: those within ±25% of the merchant's median amount in the window, which
@@ -988,10 +1040,14 @@ def recurring(conn: sqlite3.Connection, today: date | None = None,
 
     Tracked bills (tracked_bills, or `tracked` in its place for a preview): an active row makes its merchant a bill
     on its own schedule (source tracked; never excluded, never stopped); a stopped row hides it.
+
+    `section`: whose charges count. The bills themselves ask for "bills"; the pace, a budget's bills still due and the
+    forecast ask for their own section, so leaving an account out of Bills moves no other number.
     """
     today = _today(today)
     since_yearly = _shift_months(today, -YEARLY_LOOKBACK_MONTHS).isoformat()
-    rows = conn.execute(_REC_SELECT.format(where=f"v.date >= ? AND v.spend > 0 AND {currency_sql(conn)}"),
+    rows = conn.execute(_REC_SELECT.format(where=f"v.date >= ? AND v.spend > 0 AND {currency_sql(conn)} "
+                                                 f"AND {counts_sql(conn, section)}"),
                         (since_yearly,)).fetchall()
     groups: dict[str, list[sqlite3.Row]] = defaultdict(list)
     for r in rows:
@@ -1008,7 +1064,8 @@ def recurring(conn: sqlite3.Connection, today: date | None = None,
         txns.sort(key=lambda t: t["date"])
         mine = [k for k in keys if k in active]
         if mine:
-            items.append(_tracked_item(conn, active[mine[-1]], txns, keys, today))
+            if item := _tracked_item(conn, active[mine[-1]], txns, keys, today, section):
+                items.append(item)
             done.update(mine)
             continue
         if stopped.intersection(keys):
@@ -1036,8 +1093,8 @@ def recurring(conn: sqlite3.Connection, today: date | None = None,
             usual=(_season(_per_day(txns), today) or _season(core, today)) if variable else None,
             currency=_display(conn)))
     for key, t in active.items():  # tracked, with no charge in the last 25 months (its anchor may still be there)
-        if key not in done:
-            items.append(_tracked_item(conn, t, [], [key], today))
+        if key not in done and (item := _tracked_item(conn, t, [], [key], today, section)):
+            items.append(item)
     items.sort(key=lambda r: (r["next_expected"], r["merchant"].casefold()))
     totals = {"bill": 0.0, "subscription": 0.0}
     for r in items:
@@ -1053,7 +1110,7 @@ def alerts(conn: sqlite3.Connection, month: str, today: date | None = None,
     """Cap alerts (warn / over, from spend + the category's bills still due this month) and broken connections.
     `key` is stable, for deduping notifications. polish P2e: a group budget alerts at the same thresholds (kind "cap",
     so the same Settings switches apply, with `group` instead of `category`); the caps inside it still alert on their own."""
-    cats = cats if cats is not None else category_spend(conn, month, today)
+    cats = cats if cats is not None else category_spend(conn, month, today, section="budgets")
     cur = _display(conn)
     out = []
     for c in cats:
@@ -1110,12 +1167,12 @@ def alerts(conn: sqlite3.Connection, month: str, today: date | None = None,
 
 # --- 8. cash flow ------------------------------------------------------------------------------------
 
-def first_transaction_dates(conn: sqlite3.Connection) -> dict[str, str]:
+def first_transaction_dates(conn: sqlite3.Connection, section: str = "spending") -> dict[str, str]:
     """Earliest transaction date per connected bank (history depth differs a lot between banks)."""
     rows = conn.execute(
         f"""SELECT COALESCE(i.institution_name, i.institution_id, i.item_id) AS bank, MIN(t.date)
            FROM transactions t JOIN items i ON i.item_id = t.item_id
-           WHERE t.removed = 0 AND i.removed_at IS NULL AND {account_policy_sql("t")}
+           WHERE t.removed = 0 AND i.removed_at IS NULL AND {account_policy_sql("t", section=section)}
            GROUP BY i.item_id ORDER BY bank""")
     out: dict[str, str] = {}
     for bank, first in rows:
@@ -1124,15 +1181,15 @@ def first_transaction_dates(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def cashflow(conn: sqlite3.Connection, months: int = 6, today: date | None = None,
-             end: str | None = None) -> dict[str, Any]:
+             end: str | None = None, section: str = "spending") -> dict[str, Any]:
     """Income / spending / net per month, oldest first. A month is `partial` when it starts before a
     connected bank's first transaction; `missing` names those banks."""
     today = _today(today)
     end = end or month_of(today)
-    first = first_transaction_dates(conn)
+    first = first_transaction_dates(conn, section)
     out = []
     for m in (add_months(end, -i) for i in range(months - 1, -1, -1)):
-        income, spending = _income(conn, m), _spend(conn, m)
+        income, spending = _income(conn, m, section), _spend(conn, m, section)
         missing = sorted(bank for bank, f in first.items() if f > f"{m}-01")
         out.append({"month": m, "income": income, "spending": spending, "net": _r(income - spending),
                     "coverage": "partial" if missing else "full", "missing": missing,
@@ -1176,38 +1233,25 @@ NETWORTH_EXCLUDED = "networth_excluded"
 MAX_NETWORTH_EXCLUDED = 1000
 # The account inclusion policy: one denylist, shared with db.account_policy_sql. It is separate from
 # networth_excluded: this one leaves an account out of every read, not just Custom net worth.
-MAX_EXCLUDED_ACCOUNTS = 1000
+MAX_EXCLUDED_ACCOUNTS = visibility.MAX_ACCOUNTS
 
 
-def excluded_accounts(conn: sqlite3.Connection) -> list[str]:
-    """The saved account policy: the ids left out of every read, once each. The shape is validated by
-    db.account_policy_value, the same one the SQL predicate uses: an absent, malformed or non-list value reads as empty
-    (every account counts), and a mixed array applies its string ids only."""
-    row = conn.execute("SELECT value FROM settings WHERE key = ?", (ACCOUNT_POLICY_KEY,)).fetchone()
-    return account_policy_value(row["value"] if row else None)[0]
+def excluded_accounts(conn: sqlite3.Connection, section: str = "everywhere") -> list[str]:
+    """The ids a section leaves out, once each: db.account_policy_sql's answer in Python, from the same POLICY_SECTIONS.
+    The shape is validated by db.account_policy_value, the same one the SQL predicate uses: an absent, malformed or
+    non-list value reads as empty (every account counts), and a mixed array applies its string ids only."""
+    out: list[str] = []
+    for key in POLICY_SECTIONS[section]:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        out += [x for x in account_policy_value(row["value"] if row else None)[0] if x not in out]
+    return out
 
 
 def save_excluded_accounts(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]:
-    """Save the account policy: the ids left out, once each, in the order given. Unlike networth_excluded, an id that
-    is not a current account is kept: a bank can be temporarily removed without silently clearing its policy."""
-    kept: list[str] = []
-    for x in ids:
-        if isinstance(x, str) and x and x not in kept:
-            kept.append(x)
-    previous = set(excluded_accounts(conn))
-    with conn:
-        conn.execute("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE "
-                     "SET value = excluded.value, updated_at = excluded.updated_at",
-                     (ACCOUNT_POLICY_KEY, json.dumps(kept), now()))
-    if set(kept) != previous:   # a loan's derived balance/history follows the policy without waiting for a match run
-        from . import manual   # manual imports this module; importing it here keeps the module graph acyclic
-        loans = [r[0] for r in conn.execute(
-            "SELECT id FROM manual_accounts WHERE kind IN ('loan', 'credit_card') AND archived_at IS NULL").fetchall()]
-        if loans:
-            with conn:
-                for loan_id in loans:
-                    manual.rebuild_loan(conn, loan_id)
-    return kept
+    """`finance account-policy` and the settings API: replace the owner's hidden accounts, once each, in the order given
+    (visibility.set_hidden: SimpleFIN's duplicates are a list of their own and stay out). Unlike networth_excluded, an id
+    that is not a current account is kept: a bank can be temporarily removed without silently clearing its policy."""
+    return visibility.set_hidden(conn, ids)
 
 
 def _policy_account_details(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
@@ -1265,7 +1309,7 @@ def networth_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     (what it adds: its money is in the card's balance) and counted_in its card's id; every other account counted_in None."""
     out = []
     observations = ais_balance_state(conn)
-    policy = set(excluded_accounts(conn))
+    policy = set(excluded_accounts(conn, "networth"))
     display = _display(conn)
     held = oncard.counted(conn, policy)   # {loan id: card id}
     for a in [*conn.execute(
@@ -1374,7 +1418,7 @@ def _month_start(conn: sqlite3.Connection, today: date, policy_excluded: Iterabl
                        ORDER BY s.date DESC LIMIT 1) AS baseline
                FROM accounts a JOIN items i ON i.item_id = a.item_id
                WHERE i.removed_at IS NULL AND a.type IN ('depository', 'investment', 'credit', 'loan')
-                 AND {account_policy_sql("a")}
+                 AND {account_policy_sql("a", section="networth")}
                  AND {currency_is_sql(display, "a.iso_currency")}""",
             (first,)).fetchall():
         groups[GROUP_OF_TYPE[r["type"]]].append(r["baseline"])
@@ -1415,7 +1459,7 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
     its balance in no total (All, Custom, the month start, every history point); the Loans group's `on_cards` and the
     Credit cards group's `instalments` say how much of the card total that is."""
     skip = set(networth_excluded(conn) if excluded is None else excluded)
-    policy = set(excluded_accounts(conn))
+    policy = set(excluded_accounts(conn, "networth"))
     held = oncard.counted_nw_ids(conn, policy)   # loans held on a card: counted in the card's balance, never twice
     held_total, held_count = 0.0, 0
     display = _display(conn)
@@ -1429,7 +1473,7 @@ def net_worth(conn: sqlite3.Connection, history: bool = True, excluded: Iterable
                       a.available_balance, a.credit_limit, a.iso_currency, i.item_id, i.institution_name,
                       i.institution_id, i.status, i.error_code
                FROM accounts a JOIN items i ON i.item_id = a.item_id
-               WHERE i.removed_at IS NULL AND {account_policy_sql("a")}
+               WHERE i.removed_at IS NULL AND {account_policy_sql("a", section="networth")}
                ORDER BY i.created_at, a.type, a.name"""),
               *[x for x in alpaca.networth_rows(conn) if x["account_id"] not in policy]]:  # TASK-19: the Alpaca live account (read-only API), counted while ACTIVE
         bal = a["current_balance"] or 0.0
@@ -1580,7 +1624,7 @@ def net_worth_history(conn: sqlite3.Connection, excluded: Iterable[str] = (),
     today, on every day); a caller passing a set includes those loans itself (net_worth() does)."""
     skip = set(excluded)
     if policy_excluded is None:
-        saved_policy = set(excluded_accounts(conn))
+        saved_policy = set(excluded_accounts(conn, "networth"))
         policy = saved_policy | oncard.counted_nw_ids(conn, saved_policy)
     else:
         policy = set(policy_excluded)

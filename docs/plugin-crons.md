@@ -84,6 +84,9 @@ Settings page offers are reported (a category at 80% of its cap, over its cap, a
 its switch is on. Switched-off integrations are skipped: AI off queues nothing, and the valuation and Alpaca steps
 follow their own settings.
 
+The report's agent reads all of this, so it gets nothing about an account you hid everywhere: no name, no alert and no
+line about its payments.
+
 Every step prints one status line (`ok`, `partial`, `skipped` or `FAILED`) and the last lines of its output, and the
 run ends with `== status: ok` or `== status: partial` naming the failed steps. Artifacts go to
 `$HERMES_HOME/cache/hermes-finance/` (mode 0700, files 0600) under dated names. When a step fails, it writes nothing
@@ -98,8 +101,8 @@ webhooks) or a single-query `hermes chat -q` run. With `approvals.cron_mode`, `u
 set to `approve`, Hermes would treat the finance write tools' approval request as a yes. So the plugin blocks them
 there instead of asking:
 
-- in a scheduled job: the four write tools and `finance_sync` (the job already ran its own sync);
-- on an unattended platform or in a single-query run: the four write tools and a billed `finance_sync` refresh, also
+- in a scheduled job: every write tool and `finance_sync` (the job already ran its own sync);
+- on an unattended platform or in a single-query run: every write tool and a billed `finance_sync` refresh, also
   when the plugin can't read the database to describe the change.
 
 The read tools answer as usual everywhere. The daily job classifies with `finance ai-apply`, the app's validated

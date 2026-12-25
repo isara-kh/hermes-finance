@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import caticons, config
 
-SCHEMA_VERSION = 30  # 2: balance_snapshots; 3: ai_runs, ai_run_groups, ai_reviews;
+SCHEMA_VERSION = 32  # 2: balance_snapshots; 3: ai_runs, ai_run_groups, ai_reviews;
                      # 4: manual_accounts, manual_balance_history, loan_payments, holding_snapshots;
                      # 5: institutions, security_logos; 6: settings;
                      # 7: manual_accounts vin..value_source, asset_valuations, vin_decodes, api_usage, api_calls;
@@ -69,6 +69,13 @@ SCHEMA_VERSION = 30  # 2: balance_snapshots; 3: ai_runs, ai_run_groups, ai_revie
                      #    completion a row belongs to (SHA-256 of its public token). It is not binding data — it can
                      #    answer nothing — but it is what makes the "Plaid may have used a slot" count one per
                      #    completion when a question is submitted, declined, lapses or is retried. No data step.
+                     # 29 (Enable Banking): ais_accounts; the provider / source CHECKs gain 'enablebanking'
+                     # 30 (Enable Banking): ais_balance_state, the day each stored balance was true
+                     # 31 (synced loan, issue #67): manual_accounts.linked_account_id (_v31_synced_loan), the synced
+                     #    loan a car or home is financed by. NULL on every existing row: the upgrade links nothing.
+                     # 32 (Enable Banking, issue #61): ais_sessions, one row per bank consent with the session id that
+                     #    closes it. A consent from before this version gets a row with no id (_v32_ais_sessions).
+                     #    And ais_connections, how often a connection was disconnected or brought back.
 
 # link_attempts.outcome (documented here, never inside the stored CREATE text: a fresh and an upgraded database must
 # have byte-identical sqlite_master rows — tests/test_schema_v25_pdf.py compares them):
@@ -348,7 +355,7 @@ CREATE TABLE IF NOT EXISTS manual_accounts (
                                               -- vehicle / property: the manual loan it's financed by (its equity)
     -- v22 (multi-currency)
     currency        TEXT                      -- ISO 4217 code, or a provider's custom id; NULL reads as the display currency
-);
+, linked_account_id TEXT);
 
 -- Balance of a manual account over time: the entered balance on its balance_as_of day, plus (loans) the
 -- balance after each applied payment on the payment's day. Net worth history reads these.
@@ -618,7 +625,23 @@ def _migrate_task18(conn: sqlite3.Connection, before: int) -> None:
 # The account inclusion policy: one denylist setting, shared by every read that aggregates accounts or transactions.
 # A JSON list of ids in the same space insights.networth_excluded uses (a Plaid account_id, or "manual:<id>"). It is
 # deliberately separate from networth_excluded (Custom net worth's own selection) and chart_excluded_categories.
+# visibility.py owns the writes: this list is the owner's hidden accounts and SimpleFIN's duplicates together.
 ACCOUNT_POLICY_KEY = "excluded_accounts"
+
+# What a reader leaves out, by the section it feeds: the settings whose ids don't count there. Every reader of the policy
+# goes through this table, in SQL (account_policy_sql) and in Python (insights.excluded_accounts). "everywhere" is what
+# v_transactions leaves out, so a reader of that view adds its own section on top (insights.counts_sql). The six sections
+# with a list of their own (#47) can each leave out an account that still counts in the others. Custom net worth has its
+# own list too, but it was there first: networth_excluded, which insights.net_worth reads. "networth" here is the full
+# net worth, which only leaves out what is hidden everywhere.
+SECTION_KEYS = {s: f"left_out.{s}" for s in ("spending", "budgets", "bills", "goals", "investments", "transactions")}
+POLICY_SECTIONS: dict[str, tuple[str, ...]] = {
+    "everywhere": (ACCOUNT_POLICY_KEY,),
+    "networth": (ACCOUNT_POLICY_KEY,),
+    # spending: reports and the forecast follow it; investments: Investments & debt; transactions: the list, its tags and
+    # its coverage
+    **{s: (ACCOUNT_POLICY_KEY, key) for s, key in SECTION_KEYS.items()},
+}
 
 
 def account_policy_value(raw: str | None) -> tuple[list[str], str]:
@@ -647,19 +670,24 @@ def account_policy_value(raw: str | None) -> tuple[list[str], str]:
     return ids, "partial" if bad else "valid"
 
 
-def account_policy_sql(alias: str, column: str = "account_id") -> str:
-    """The one policy predicate: a row counts unless its account id is in ACCOUNT_POLICY_KEY.
+def account_policy_sql(alias: str, column: str = "account_id", section: str = "everywhere") -> str:
+    """The one policy predicate: a row counts unless its account id is in one of the section's lists (POLICY_SECTIONS;
+    an unknown section is a KeyError, never "leave nothing out").
 
     NULL-safe and corrupt-setting-safe: an empty or NULL id is never hidden (NULL NOT IN (...) is NULL), and only a
     JSON array's string ids apply (account_policy_value's shape). A malformed setting or a scalar/object reads as an
     empty list, as it does in Python. `alias` is an internal table alias, never user input; `column` lets a manual
     account id be composed into the same comparison."""
     ref = f"{alias}.{column}"
+    # one key reads `= 'x'`: v_transactions is stored in the database, so its "everywhere" text can't change without a
+    # schema version
+    keys = POLICY_SECTIONS[section]
+    match = f"= '{keys[0]}'" if len(keys) == 1 else f"IN ({', '.join(repr(k) for k in keys)})"
     return (f"({ref} IS NULL OR {ref} = '' OR NOT EXISTS ("
             "SELECT 1 FROM settings s, "
             "json_each(CASE WHEN json_valid(s.value) THEN "
             "CASE WHEN json_type(s.value) = 'array' THEN s.value ELSE '[]' END ELSE '[]' END) j "
-            f"WHERE s.key = '{ACCOUNT_POLICY_KEY}' AND typeof(j.value) = 'text' AND j.value <> '' "
+            f"WHERE s.key {match} AND typeof(j.value) = 'text' AND j.value <> '' "
             f"AND j.value = {ref}))")
 
 
@@ -1036,6 +1064,39 @@ def _v30_ais_balances(conn: sqlite3.Connection) -> None:
                     FROM ais_accounts a LEFT JOIN balance_snapshots b USING(account_id) GROUP BY a.account_id""")
 
 
+def _v31_synced_loan(conn: sqlite3.Connection) -> None:
+    """v30 -> v31 (issue #67): manual_accounts.linked_account_id, the accounts.account_id of the synced loan a vehicle /
+    property is financed by. At most one of it and linked_loan_id is set (manual.py). No foreign key: the link outlives
+    a removed connection, so it works again when the account comes back. The upgrade links nothing.
+
+    ALTER TABLE leaves its text after the last column's comment, which is why the CREATE TABLE above ends the way it
+    does: a fresh and an upgraded database keep byte-identical sqlite_master rows."""
+    if "linked_account_id" not in {r[1] for r in conn.execute("PRAGMA table_info(manual_accounts)")}:
+        conn.execute("ALTER TABLE manual_accounts ADD COLUMN linked_account_id TEXT")
+
+
+def _v32_ais_sessions(conn: sqlite3.Connection) -> None:
+    """v31 -> v32 (issue #61): one row per Enable Banking consent. A renewal adds a row and keeps the old one, because
+    the old consent may still be open at the bank. session_id is a secret (HIDDEN_COLUMNS; backup.py removes it).
+
+    A connection made before this version has no stored id. It gets one row with a NULL id, so Disconnect knows there is
+    a consent it can't close. The NOT EXISTS guard makes a rerun change nothing.
+
+    ais_connections counts how often a connection was disconnected or brought back, so a trip to the bank can tell that
+    the owner decided something since it started. No row means zero, so the upgrade adds none."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS ais_connections (
+        item_id TEXT PRIMARY KEY REFERENCES items(item_id), switches INTEGER NOT NULL DEFAULT 0)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS ais_sessions (
+        id INTEGER PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(item_id),
+        session_id TEXT, country TEXT, valid_until TEXT NOT NULL, created_at TEXT NOT NULL, closed_at TEXT)""")
+    rows = conn.execute("""SELECT a.item_id, s.valid_until, MAX(julianday(s.valid_until))
+                           FROM ais_accounts s JOIN accounts a USING(account_id)
+                           WHERE NOT EXISTS (SELECT 1 FROM ais_sessions x WHERE x.item_id = a.item_id)
+                           GROUP BY a.item_id""").fetchall()
+    conn.executemany("INSERT INTO ais_sessions(item_id, valid_until, created_at) VALUES(?,?,?)",
+                     [(item, until, now()) for item, until, _ in rows])
+
+
 def ais_balance_state(conn: sqlite3.Connection) -> dict:
     """Non-secret observation metadata shared by dashboard, forecasts and read-only tools."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -1052,6 +1113,19 @@ def ais_balance_state(conn: sqlite3.Connection) -> dict:
     return {aid: {"booked_as_of": booked, "available_as_of": available,
                   "retained_booked": bool(rb), "retained_available": bool(ra)}
             for aid, booked, available, rb, ra in rows}
+
+
+def ais_unshared(conn: sqlite3.Connection) -> set[str]:
+    """The Enable Banking accounts the current consent leaves out: their uid is empty, so no sync can refresh them. The
+    row and its last balance stay for history. Plaid and SimpleFIN accounts have no ais_accounts row: never in here.
+
+    A read-only connection reads uid and access_token as NULL (HIDDEN_COLUMNS), so it can't tell and gets an empty set.
+    ais_balance_state still says there that the balance of such an account is carried forward."""
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 29:   # not upgraded yet: no such table
+        return set()
+    return {r[0] for r in conn.execute("""SELECT s.account_id FROM ais_accounts s JOIN accounts a USING(account_id)
+                                          JOIN items i USING(item_id)
+                                          WHERE s.uid IS NULL AND i.access_token IS NOT NULL""")}
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
@@ -1105,6 +1179,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
         _v29_enablebanking(conn)
         if before < 30:
             _v30_ais_balances(conn)
+        _v31_synced_loan(conn)   # idempotent
+        _v32_ais_sessions(conn)  # idempotent
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
@@ -1679,7 +1755,7 @@ HIDDEN_COLUMNS = frozenset({("items", "access_token"), ("auth_users", "password_
                             ("auth_recovery_codes", "code_hash"), ("auth_sessions", "token_hash"),
                             ("auth_sessions", "csrf"), ("mcp_tokens", "token_hash"),
                             ("rule_deletions", "receipt_hash"),
-                            ("ais_accounts", "uid"),
+                            ("ais_accounts", "uid"), ("ais_sessions", "session_id"),
                             # v27: the bounded account labels a pending comparison needs, and the question's binding
                             # material (never the token itself), are not the owner's to query
                             ("link_attempts", "accounts"), ("link_attempts", "owner"),
