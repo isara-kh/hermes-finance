@@ -24,6 +24,13 @@
     + f.account.length + (f.source ? 1 : 0);
   // The income sources Cash flow counts (reports.INCOME_LABELS): a row opens Transactions on one of them (?source=)
   const SOURCES = {paychecks: 'Paychecks', interest_tax_refunds: 'Interest and tax refunds', other: 'Other income'};
+  // A picked account's label: from the last facets answer, else the page's account list, else the id itself.
+  const acctNameOf = (id, facets) => {
+    const f = (facets && facets.accounts || []).find((a) => a.account_id === id)
+      || (TX.el.accts || []).find((a) => a.account_id === id);
+    if (!f) return id;
+    return `${f.name || 'Account'}${f.mask ? ` \u2022\u2022${f.mask}` : ''}`;
+  };
   const groupOf = (data, name) => (data ? data.groups.find((g) => g.categories.some((c) => c.name === name)) : null);
 
   // ---- the bar: the Filters button; under it, the chips of what's picked ----------------------------------------------
@@ -242,13 +249,7 @@
       fill(tagBox, head, h('div', {class: 'tfddp'}, all.length > 6 ? tq : null, list, h('p', {class: 'tfnote'}, 'Matches any selected tag')));
     }
 
-    const acctNameOf = (id) => {
-    const f = (facets && facets.accounts || []).find((a) => a.account_id === id)
-      || (TX.el.accts || []).find((a) => a.account_id === id);
-    if (!f) return id;
-    return `${f.name || 'Account'}${f.mask ? ` ••${f.mask}` : ''}`;
-  };
-  function drawBanks() {
+    function drawBanks() {
       const pill = (value, label) => h('button', {class: 'tfpill', type: 'button', 'aria-pressed': String(D.bank === value),
         onclick: () => { D.bank = value; changed(); }}, label);
       fill(bankBox, pill('', 'All banks'), TX.el.banks.map((b) => pill(b, b)));
@@ -257,7 +258,7 @@
     function summary() {
       const on = [D.uncategorized ? 'Uncategorized' : null, ...[...D.group].map((g) => `${g} (all)`),
         ...[...D.category].map((c) => catLabel(c)),
-        ...[...D.tag].map((x) => `#${x}`), D.bank || null, ...[...D.account].map((a) => acctNameOf(a))].filter(Boolean);
+        ...[...D.tag].map((x) => `#${x}`), D.bank || null, ...[...D.account].map((a) => acctNameOf(a, facets))].filter(Boolean);
       const k = D.category.size + D.group.size + (D.uncategorized ? 1 : 0);
       catCount.textContent = k ? `${k} selected` : '';
       sub.textContent = on.length ? `${on.length} active · ${on.join(', ')}` : 'Nothing picked: every payment shows';
@@ -288,13 +289,13 @@
     function drawAccounts() {
       const all = facets ? facets.accounts : [];
       const extra = [...D.account].filter((id) => !all.some((a) => a.account_id === id))
-        .map((id) => ({account_id: id, name: acctNameOf(id), mask: null, institution: null, count: 0}));
+        .map((id) => ({account_id: id, name: id, mask: null, institution: null, count: 0}));
       const rows = [...extra, ...all].map((a) => h('label', {class: 'tfr'},
         box(D.account.has(a.account_id), false, (on) => {
           if (on) D.account.add(a.account_id); else D.account.delete(a.account_id);
           changed();
-        }, acctNameOf(a.account_id)),
-        h('span', {class: 'tft'}, acctNameOf(a.account_id),
+        }, acctNameOf(a.account_id, facets)),
+        h('span', {class: 'tft'}, acctNameOf(a.account_id, facets),
           a.institution ? h('span', {class: 'tfsub2'}, ` · ${a.institution}`) : null),
         n(a.count)));
       fill(acctBox, rows.length ? rows : h('p', {class: 'tfnone'}, 'No accounts yet.'));
