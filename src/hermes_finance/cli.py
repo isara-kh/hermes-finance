@@ -881,7 +881,7 @@ def cmd_budget_status(args) -> int:
 def cmd_txns(args) -> int:
     return _read(args, lambda conn, today: reads.txns(conn, _filters(args, conn, today, default_period="all"), today,
                                                       args.search, args.flagged, args.uncategorized, args.tag,
-                                                      args.group, args.sort),
+                                                      args.group, args.sort, args.account_pick),
                  reads.txns_text)
 
 
@@ -1337,13 +1337,15 @@ authorized, then by id (the Transactions page's order).
                     amount (e.g. 465.10)
   --tag NAME        only rows with this tag; repeat it for any of several
   --group NAME      only rows in a category of this group (Food, Bills, ...); a split purchase by any of its lines
+  --account-pick ID only rows on this account id (Plaid account_id or manual:<id>); repeat for any of several.
+                    Composes with --account (by last digits or name); the Transactions page's ?account= picks
   --sort ORDER      date_desc (default), date_asc, amount_desc, amount_asc, merchant_asc, merchant_desc,
                     category_asc, category_desc, account_asc, account_desc (amount: Plaid sign, money out first)
   --flagged         flagged by the AI and not decided by you since
   --uncategorized   under Other and nobody decided it (not confirmed or changed by the AI, not filed there
                     by you or your rule), or with no category at all
 
-JSON: {today, period, filters: {category, merchant, account, search, flagged, uncategorized, tag?, group?, sort},
+JSON: {today, period, filters: {category, merchant, account, search, flagged, uncategorized, tag?, group?, account_pick?, sort},
         total, count, limit, counts: {all, review, spend, income, transfers},
         rows: [{transaction_id, date, name, merchant, merchant_name, amount, category, category_source, account,
                 account_name, account_mask, institution_name, pending, ai_flagged, review, ai_note, is_income,
@@ -1550,6 +1552,8 @@ def _add_read_commands(sub) -> None:
     s.add_argument("--uncategorized", action="store_true", help="only rows without a decided category (undecided Other, or none)")
     s.add_argument("--tag", metavar="NAME", action="append", help="only rows with this tag (case-insensitive; repeat for any)")
     s.add_argument("--group", metavar="NAME", help="only rows in this category group (case-insensitive)")
+    s.add_argument("--account-pick", metavar="ID", action="append",
+                   help="only rows on this account id (a Plaid account_id or manual:<id>; repeat for any, the page's ?account=)")
     s.add_argument("--sort", metavar="ORDER", default=api.DEFAULT_SORT, choices=api.SORTS, help="see below")
     s = read("networth", "assets, debts and net worth, grouped as on the Accounts page", NETWORTH_EPILOG,
              cmd_networth)

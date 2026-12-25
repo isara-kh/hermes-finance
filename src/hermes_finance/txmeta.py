@@ -28,8 +28,8 @@ MAX_TAG = 40
 MAX_TAGS = 20
 MAX_FILTER_NAME = 60
 MAX_FILTERS = 50
-FILTER_KEYS = ("q", "category", "group", "uncategorized", "bank", "kind", "tag", "source")
-LIST_KEYS = ("category", "group", "tag")   # polish P1: one name, or a list of them (any matches)
+FILTER_KEYS = ("q", "category", "group", "uncategorized", "bank", "kind", "tag", "source", "account")
+LIST_KEYS = ("category", "group", "tag", "account")   # polish P1: one name, or a list of them (any matches)
 MAX_PICKS = 60
 KIND_VALUES = ("all", "review", "spend", "income", "transfers")
 TAG_RE = re.compile(r"[^\s#,][^,#]{0,39}")
@@ -253,10 +253,10 @@ def all_tags(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 # --- saved filters ---------------------------------------------------------------------------------------------------
 
 def clean_filters(conn: sqlite3.Connection, value: Any) -> dict[str, str | list[str]]:
-    """{q, category, group, uncategorized, bank, kind, tag, source}: each text; category, group and tag may be lists (polish
+    """{q, category, group, uncategorized, bank, kind, tag, source, account}: each text; category, group, tag and account may be lists (polish
     P1: any of them), kept as one name when there's one; uncategorized is "1" or left out."""
     if not isinstance(value, dict):
-        raise TxMetaError("filters must be an object {q, category, group, uncategorized, bank, kind, tag, source}", field="filters")
+        raise TxMetaError("filters must be an object {q, category, group, uncategorized, bank, kind, tag, source, account}", field="filters")
     unknown = sorted(set(value) - set(FILTER_KEYS))
     if unknown:
         raise TxMetaError(f"unknown filter {str(unknown[0])[:40]!r}", field="filters")
@@ -300,7 +300,7 @@ def clean_filters(conn: sqlite3.Connection, value: Any) -> dict[str, str | list[
         if vals:
             out[k] = vals if len(vals) > 1 else vals[0]
     if not out:
-        raise TxMetaError("there's nothing to save: search, pick a category, a bank, a kind or a tag first", field="filters")
+        raise TxMetaError("there's nothing to save: search, pick a category, a bank, an account, a kind or a tag first", field="filters")
     return out
 
 

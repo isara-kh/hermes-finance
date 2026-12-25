@@ -416,7 +416,7 @@ def _group(conn: sqlite3.Connection, name: str) -> str:
 
 def txns(conn: sqlite3.Connection, f: Filters, today: date, search: str | None = None, flagged: bool = False,
          uncategorized: bool = False, tag: str | list[str] | None = None, group: str | None = None,
-         sort: str = api.DEFAULT_SORT) -> dict[str, Any]:
+         sort: str = api.DEFAULT_SORT, account_pick: str | list[str] | None = None) -> dict[str, Any]:
     """Transactions newest first, or in `sort`'s order (the Transactions page's query and rows). Every filter narrows;
     with several tags (polish P1), any of them matches."""
     where, args = f.sql(split_aware=True)
@@ -433,6 +433,19 @@ def txns(conn: sqlite3.Connection, f: Filters, today: date, search: str | None =
     if tags:
         where.append(txmeta.any_tag_sql(len(tags)))
         args += tags
+    picks: list[str] = []
+    for x in [account_pick] if isinstance(account_pick, str) else (account_pick or []):
+        x = _text(x, "--account-pick") if isinstance(x, str) else None
+        if x is None:
+            raise ReadError("--account-pick must be text")
+        if x not in picks:
+            picks.append(x)
+    if len(picks) > api.MAX_PICKS:
+        raise ReadError(f"--account-pick takes at most {api.MAX_PICKS} values")
+    if picks:  # the Transactions page's ?account= picks, by account_id (composes with --account's name match)
+        sql, sargs = api._account_sql(picks)
+        where.append(sql)
+        args += sargs
     if group is not None:  # polish P1: a whole category group, a split purchase by its lines
         group = _group(conn, group)
         sql, gargs = api.category_filter([], [group])
@@ -457,7 +470,8 @@ def txns(conn: sqlite3.Connection, f: Filters, today: date, search: str | None =
             "sums": {k: v for k, v in sums.items() if round(v * 100)},
             "filters": {**f.json(), "search": search, "flagged": flagged, "uncategorized": uncategorized,
                         **({"tag": tags[0] if len(tags) == 1 else tags} if tags else {}),
-                        **({"group": group} if group is not None else {}), "sort": sort},
+                        **({"group": group} if group is not None else {}),
+                        **({"account_pick": picks} if picks else {}), "sort": sort},
             "total": page["total"], "count": len(rows), "limit": f.limit, "counts": page["counts"], "rows": rows}
 
 

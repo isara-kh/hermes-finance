@@ -44,6 +44,7 @@ def two_accounts(conn):
     mid = conn.execute("SELECT id FROM manual_accounts WHERE name = 'Test Card'").fetchone()[0]
     t["manual_row"] = f.tx(conn, "2026-10-11", 55.00, "Manual Shop", cat="Groceries",
                            account_id=f"manual:{mid}", item_id="import", tid="t-manual")
+    conn.execute("UPDATE transactions SET source = 'import' WHERE transaction_id = 't-manual'")
     classify.set_category(conn, t["manual_row"], "Groceries")
     t["manual_account"] = f"manual:{mid}"
     t["manual_row"] = "t-manual"
@@ -88,7 +89,8 @@ def test_account_composes_with_kind_bank_category_q_and_window(two_accounts, con
     assert set(ids(get(conn, account="acc_chk", bank="Chase"))) == {t["lunch"], t["coffee"], t["pay"]}
     assert ids(get(conn, account="acc_chk", category="Entertainment")) == []
     assert ids(get(conn, account=["acc_chk", "acc_nova"], category="Eating Out", q="blue")) == [t["coffee"]]
-    assert get(conn, account="acc_chk", since="2026-10-07", until="2026-10-31")["total"] == 1
+    assert api.transactions(conn, {"account": "acc_chk", "since": "2026-10-07", "until": "2026-10-31",
+                                   "limit": "500"}, TODAY)["total"] == 1
     # counts, sum and day totals follow the account picks
     page = get(conn, account="acc_nova")
     assert page["counts"] == {"all": 2, "review": 0, "spend": 2, "income": 0, "transfers": 0}
@@ -100,9 +102,9 @@ def test_account_facets_ignore_the_account_picks_but_follow_the_rest(two_account
     t = two_accounts
     facets = get(conn, facets="1")["facets"]["accounts"]
     assert facets == [
-        {"account_id": "acc_chk", "name": "Chase Checking", "count": 3},
-        {"account_id": "acc_nova", "name": "Nova Checking", "count": 2},
-        {"account_id": t["manual_account"], "name": "Test Card", "count": 1},
+        {"account_id": "acc_chk", "name": "Checking", "mask": "1234", "institution": "Chase", "count": 3},
+        {"account_id": "acc_nova", "name": "Nova Checking", "mask": "9876", "institution": "Nova", "count": 2},
+        {"account_id": t["manual_account"], "name": "Test Card", "mask": None, "institution": "TestBank", "count": 1},
     ]
     # picking an account does not zero the others' counts (so another can be added)
     picked = get(conn, account="acc_chk", facets="1")["facets"]["accounts"]
@@ -110,15 +112,15 @@ def test_account_facets_ignore_the_account_picks_but_follow_the_rest(two_account
     # ...but the rest of the filters do narrow them
     spend = get(conn, account="acc_chk", kind="spend", facets="1")["facets"]["accounts"]
     assert spend == [
-        {"account_id": "acc_chk", "name": "Chase Checking", "count": 2},
-        {"account_id": "acc_nova", "name": "Nova Checking", "count": 2},
-        {"account_id": t["manual_account"], "name": "Test Card", "count": 1},
+        {"account_id": "acc_chk", "name": "Checking", "mask": "1234", "institution": "Chase", "count": 2},
+        {"account_id": "acc_nova", "name": "Nova Checking", "mask": "9876", "institution": "Nova", "count": 2},
+        {"account_id": t["manual_account"], "name": "Test Card", "mask": None, "institution": "TestBank", "count": 1},
     ]
     by_cat = get(conn, category="Entertainment", facets="1")["facets"]["accounts"]
     assert by_cat == [
-        {"account_id": "acc_chk", "name": "Chase Checking", "count": 0},
-        {"account_id": "acc_nova", "name": "Nova Checking", "count": 1},
-        {"account_id": t["manual_account"], "name": "Test Card", "count": 0},
+        {"account_id": "acc_chk", "name": "Checking", "mask": "1234", "institution": "Chase", "count": 0},
+        {"account_id": "acc_nova", "name": "Nova Checking", "mask": "9876", "institution": "Nova", "count": 1},
+        {"account_id": t["manual_account"], "name": "Test Card", "mask": None, "institution": "TestBank", "count": 0},
     ]
 
 

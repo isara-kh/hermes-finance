@@ -204,7 +204,7 @@ SORTS = {
                      f"COALESCE(v.account_mask, '') DESC, v.date DESC, {WITHIN_DAY}"),
 }
 DEFAULT_SORT = "date_desc"
-LIST_PARAMS = ("category", "group", "tag")   # may repeat: any of them matches
+LIST_PARAMS = ("category", "group", "tag", "account")   # may repeat: any of them matches
 SPLIT_SQL = "EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = v.transaction_id)"
 
 
@@ -246,10 +246,20 @@ def _amount_sql(cats: list[str], groups: list[str]) -> tuple[str, list[Any]]:
             f"ON c.id = s.category_id WHERE s.transaction_id = v.transaction_id AND {pick}) ELSE v.amount END)", pargs)
 
 
+def _account_sql(accounts: list[str]) -> tuple[str, list[Any]] | None:
+    """The Transactions page's account picks (?account=, may repeat): a row matches when its account_id is one of
+    them (the Plaid account_id, or manual:<id>). Unlike ?bank= (by institution), this is per account, so two
+    accounts at one bank filter separately. None with nothing picked."""
+    if not accounts:
+        return None
+    return f"v.account_id IN ({', '.join('?' * len(accounts))})", list(accounts)
+
+
 def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date | None = None) -> dict[str, Any]:
     """The Transactions page: ?month, q, bank, kind, ?source= (one Cash flow income source), and (polish P1) any of the
     picked categories (?category=, may repeat), groups (?group=) or ?uncategorized=1, any of the picked tags (?tag=),
-    and ?sort= (SORTS). Every filter narrows; the counts, the total and `sum` follow all of them. `days`: each date on
+    any of the picked accounts (?account=, may repeat), and ?sort= (SORTS). Every filter narrows; the counts, the
+    total and `sum` follow all of them. `days`: each date on
     this page with its count and total over every matching row (not only this page's). With ?facets=1, `facets` (the
     filter drawer's counts)."""
     kind = params.get("kind") or "all"
@@ -286,11 +296,12 @@ def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date |
             raise ApiError(str(e)) from None
         where.append(f"{sql} AND {insights.currency_is_sql(insights._display(conn), 'v.iso_currency')}")   # the report reads the display currency only
         args += sargs
-    cats, groups, tags = (list_param(params.get(k), k) for k in LIST_PARAMS)
+    cats, groups, tags, accounts = (list_param(params.get(k), k) for k in LIST_PARAMS)
     picked = category_filter(cats, groups, params.get("uncategorized") in ("1", "true"))
     tagged = (txmeta.any_tag_sql(len(tags)), tags) if tags else None   # TASK-19: one tag; P1: any of several
-    full_where = where + [p[0] for p in (picked, tagged) if p]
-    full_args = args + [a for p in (picked, tagged) if p for a in p[1]]
+    acct = _account_sql(accounts)
+    full_where = where + [p[0] for p in (picked, tagged, acct) if p]
+    full_args = args + [a for p in (picked, tagged, acct) if p for a in p[1]]
     page = transaction_page(conn, full_where, full_args, kind, limit, offset, sort)
     bills.decorate(conn, page["rows"])  # TASK-21: "higher / lower than usual" on a tracked bill's charge (the page only)
     amount = _amount_sql(cats, groups)
@@ -299,8 +310,12 @@ def transactions(conn: sqlite3.Connection, params: dict[str, Any], today: date |
     page.update(sort=sort, **_totals(conn, full_where, full_args, kind, amount, sorted({r["date"] for r in page["rows"]})))
     page.update(period=period.json(), coverage_month=transaction_coverage(conn))
     if params.get("facets") in ("1", "true"):
-        page["facets"] = facets(conn, kind, (where + ([tagged[0]] if tagged else []), args + (tagged[1] if tagged else [])),
-                                (where + ([picked[0]] if picked else []), args + (picked[1] if picked else [])))
+        page["facets"] = facets(conn, kind, (where + ([tagged[0]] if tagged else []) + ([acct[0]] if acct else []),
+                                             args + (tagged[1] if tagged else []) + (acct[1] if acct else [])),
+                                (where + ([picked[0]] if picked else []) + ([acct[0]] if acct else []),
+                                 args + (picked[1] if picked else []) + (acct[1] if acct else [])),
+                                (where + ([picked[0]] if picked else []) + ([tagged[0]] if tagged else []),
+                                 args + (picked[1] if picked else []) + (tagged[1] if tagged else [])))
     return page
 
 
@@ -363,12 +378,13 @@ def _totals(conn: sqlite3.Connection, where: list[str], args: list[Any], kind: s
 
 
 def facets(conn: sqlite3.Connection, kind: str, for_categories: tuple[list[str], list[Any]],
-           for_tags: tuple[list[str], list[Any]]) -> dict[str, Any]:
+           for_tags: tuple[list[str], list[Any]], for_accounts: tuple[list[str], list[Any]] | None = None) -> dict[str, Any]:
     """polish P1: the filter drawer's counts, each for the kind shown and every other filter (`for_categories`: all but
     the category picks; `for_tags`: all but the tag picks). categories {name: n} and groups {name: n}: the transactions
     each would match (a split one counts once in each category its lines are in, and once in a group), so with no other
     filter a spending category's count is Where it went's; uncategorized: n; tags [{name, count}]: every tag in use,
-    most used first."""
+    most used first; accounts [{account_id, name, mask, institution, count}]: every account with rows, its count
+    ignoring the account picks (`for_accounts`, defaulting to `for_categories` for older callers)."""
     def base(w: list[str]) -> str:
         return f"{' AND '.join(w) or '1 = 1'} AND {KINDS[kind]}"
     lines = ("FROM v_transactions v LEFT JOIN transaction_splits s ON s.transaction_id = v.transaction_id "
@@ -385,7 +401,24 @@ def facets(conn: sqlite3.Connection, kind: str, for_categories: tuple[list[str],
         f"SELECT tg.id, tg.name, COUNT(t.transaction_id) AS n FROM tags tg JOIN transaction_tags tt ON tt.tag_id = tg.id "
         f"JOIN transactions t ON t.transaction_id = tt.transaction_id AND t.removed = 0 AND {account_policy_sql('t')} "
         f"GROUP BY tg.id ORDER BY n DESC, tg.name COLLATE NOCASE")]
-    return {"categories": cats, "groups": groups, "uncategorized": uncategorized, "tags": tags}
+    if for_accounts is None:   # older callers (tests): counts follow for_categories
+        for_accounts = for_categories
+    aw, aa = for_accounts
+    counted = {r["account_id"]: r["n"] for r in conn.execute(
+        f"SELECT v.account_id, COUNT(*) AS n FROM v_transactions v WHERE {base(aw)} GROUP BY v.account_id", aa)}
+    accounts_out = []
+    for aid, aname, amask, ainst in conn.execute(
+            "SELECT v.account_id, v.account_name, v.account_mask, v.institution_name FROM v_transactions v "
+            "WHERE v.account_id IS NOT NULL GROUP BY v.account_id ORDER BY v.account_name COLLATE NOCASE, v.account_id"):
+        if aname is None and str(aid).startswith("manual:"):   # the view names a manual account only for import rows
+            row = conn.execute("SELECT name, institution FROM manual_accounts WHERE id = ?",
+                               (str(aid)[7:],)).fetchone()
+            if row:
+                aname, ainst = row
+        accounts_out.append({"account_id": aid, "name": aname, "mask": amask, "institution": ainst,
+                             "count": counted.get(aid, 0)})
+    return {"categories": cats, "groups": groups, "uncategorized": uncategorized, "tags": tags,
+            "accounts": accounts_out}
 
 
 def transaction_page(conn: sqlite3.Connection, where: list[str], args: list[Any], kind: str = "all",
